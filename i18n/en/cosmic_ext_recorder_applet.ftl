@@ -14,8 +14,8 @@ idle = Idle
 # Settings
 settings = Settings
 sample-rate = Sample rate
-filename-label = Filename
-filename-placeholder = recording
+label-label = Label
+label-placeholder = ex. meeting, call with boss
 output-directory = Output Directory
 record-microphone = Record Microphone
 record-desktop = Record Desktop Audio
