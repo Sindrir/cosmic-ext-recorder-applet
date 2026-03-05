@@ -1044,6 +1044,7 @@ dependencies = [
  "libcosmic",
  "nix 0.29.0",
  "rust-embed",
+ "serde",
  "thiserror 2.0.18",
  "tokio",
  "zbus 5.14.0",

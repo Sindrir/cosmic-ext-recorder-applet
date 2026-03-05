@@ -12,6 +12,8 @@ paused = Paused
 idle = Idle
 
 # Settings
+settings = Settings
+sample-rate = Sample rate
 filename-label = Filename
 filename-placeholder = recording
 output-directory = Output Directory

@@ -133,11 +133,14 @@ pub async fn spawn_recording(
     record_desktop: bool,
     mic_path: PathBuf,
     desktop_path: PathBuf,
+    sample_rate: u32,
 ) -> Result<RecordingProcesses, RecordingError> {
+    let rate_arg = format!("--rate={sample_rate}");
+
     let mic = if record_mic {
         let child = Command::new("parec")
             .arg("--file-format=wav")
-            .arg("--rate=16000")
+            .arg(&rate_arg)
             .arg("--channels=1")
             .arg(&mic_path)
             .kill_on_drop(true)
@@ -154,7 +157,7 @@ pub async fn spawn_recording(
             .arg("--device")
             .arg(&monitor)
             .arg("--file-format=wav")
-            .arg("--rate=16000")
+            .arg(&rate_arg)
             .arg("--channels=1")
             .arg(&desktop_path)
             .kill_on_drop(true)

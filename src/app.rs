@@ -3,15 +3,18 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::config::Config;
+use crate::config::{Config, SampleRate};
 use crate::dbus::RecorderDaemonProxy;
 use crate::fl;
 use crate::recording::RecordingState;
+use cosmic::applet::{menu_button, padded_control};
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::{window::Id, Limits, Subscription};
 use cosmic::iced_winit::commands::popup::{destroy_popup, get_popup};
 use cosmic::prelude::*;
 use cosmic::widget;
+use cosmic::widget::divider;
+use cosmic::widget::segmented_button;
 use futures_util::StreamExt;
 
 #[derive(Default)]
@@ -27,6 +30,8 @@ pub struct AppModel {
     desktop_path: Option<PathBuf>,
     merged_path: Option<PathBuf>,
     error_message: Option<String>,
+    settings_open: bool,
+    sample_rate_model: segmented_button::SingleSelectModel,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +63,10 @@ pub enum Message {
     RenameRecording,
     RenameDone,
     DismissStoppedPrompt,
+
+    // Settings accordion
+    ToggleSettings,
+    SampleRateChanged(segmented_button::Entity),
 
     // Config toggles
     ToggleRecordMic(bool),
@@ -98,8 +107,10 @@ impl cosmic::Application for AppModel {
             })
             .unwrap_or_default();
 
+        let sample_rate_model = build_rate_model(config.sample_rate);
         let app = AppModel {
             core,
+            sample_rate_model,
             config,
             ..Default::default()
         };
@@ -182,7 +193,19 @@ impl cosmic::Application for AppModel {
             }
 
             Message::UpdateConfig(config) => {
+                self.sample_rate_model = build_rate_model(config.sample_rate);
                 self.config = config;
+            }
+
+            Message::ToggleSettings => {
+                self.settings_open = !self.settings_open;
+            }
+
+            Message::SampleRateChanged(id) => {
+                self.sample_rate_model.activate(id);
+                if let Some(&rate) = self.sample_rate_model.data::<SampleRate>(id) {
+                    self.config.sample_rate = rate;
+                }
             }
 
             Message::ToggleRecordMic(val) => {
@@ -507,6 +530,25 @@ async fn daemon_stream(tx: &tokio::sync::mpsc::Sender<Message>) -> Result<(), St
     Ok(())
 }
 
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+fn build_rate_model(rate: SampleRate) -> segmented_button::SingleSelectModel {
+    segmented_button::Model::builder()
+        .insert(|b| {
+            let b = b.text("16 kHz").data(SampleRate::Hz16000);
+            if rate == SampleRate::Hz16000 { b.activate() } else { b }
+        })
+        .insert(|b| {
+            let b = b.text("44.1 kHz").data(SampleRate::Hz44100);
+            if rate == SampleRate::Hz44100 { b.activate() } else { b }
+        })
+        .insert(|b| {
+            let b = b.text("48 kHz").data(SampleRate::Hz48000);
+            if rate == SampleRate::Hz48000 { b.activate() } else { b }
+        })
+        .build()
+}
+
 // ── View helpers ─────────────────────────────────────────────────────────────
 
 impl AppModel {
@@ -523,66 +565,121 @@ impl AppModel {
     }
 
     fn view_idle(&self) -> Element<'_, Message> {
-        let mut list = widget::list_column().padding(5).spacing(8);
+        let spacing = cosmic::theme::spacing();
+        let div = || {
+            padded_control(divider::horizontal::default())
+                .padding([spacing.space_xxs, spacing.space_s])
+        };
+
+        let mut col = widget::column();
 
         if let Some(ref err) = self.error_message {
-            list = list.add(
+            col = col.push(padded_control(
                 widget::row()
                     .push(widget::text::body(err.as_str()))
                     .push(widget::horizontal_space())
-                    .push(
-                        widget::button::text(fl!("dismiss")).on_press(Message::DismissError),
-                    )
+                    .push(widget::button::text(fl!("dismiss")).on_press(Message::DismissError))
                     .spacing(8)
                     .align_y(cosmic::iced::Alignment::Center),
-            );
+            ));
+            col = col.push(div());
         }
 
-        list = list.add(widget::settings::item(
-            fl!("filename-label"),
-            widget::text_input(fl!("filename-placeholder"), &self.custom_filename)
-                .on_input(Message::CustomFilenameChanged),
+        col = col.push(padded_control(
+            widget::row()
+                .push(widget::text::body(fl!("filename-label")))
+                .push(
+                    widget::text_input(fl!("filename-placeholder"), &self.custom_filename)
+                        .on_input(Message::CustomFilenameChanged),
+                )
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center),
         ));
 
-        list = list.add(widget::settings::item(
-            fl!("record-microphone"),
-            widget::toggler(self.config.record_mic).on_toggle(Message::ToggleRecordMic),
-        ));
+        col = col.push(div());
 
-        list = list.add(widget::settings::item(
-            fl!("record-desktop"),
-            widget::toggler(self.config.record_desktop).on_toggle(Message::ToggleRecordDesktop),
-        ));
-
-        list = list.add(widget::settings::item(
-            fl!("keep-individual-files"),
-            widget::toggler(self.config.keep_individual_files)
-                .on_toggle(Message::ToggleKeepIndividualFiles),
-        ));
-
-        list = list.add(
-            widget::button::suggested(fl!("start-recording")).on_press(Message::StartRecording),
+        let chevron = if self.settings_open { "go-up-symbolic" } else { "go-down-symbolic" };
+        col = col.push(
+            menu_button(
+                widget::row()
+                    .push(widget::text::body(fl!("settings")))
+                    .push(widget::horizontal_space())
+                    .push(widget::icon::from_name(chevron).size(16).symbolic(true))
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center),
+            )
+            .on_press(Message::ToggleSettings),
         );
 
-        list.into()
+        if self.settings_open {
+            col = col.push(div());
+            col = col.push(padded_control(
+                widget::row()
+                    .push(widget::text::body(fl!("record-microphone")))
+                    .push(widget::horizontal_space())
+                    .push(widget::toggler(self.config.record_mic).on_toggle(Message::ToggleRecordMic))
+                    .align_y(cosmic::iced::Alignment::Center),
+            ));
+            col = col.push(padded_control(
+                widget::row()
+                    .push(widget::text::body(fl!("record-desktop")))
+                    .push(widget::horizontal_space())
+                    .push(
+                        widget::toggler(self.config.record_desktop)
+                            .on_toggle(Message::ToggleRecordDesktop),
+                    )
+                    .align_y(cosmic::iced::Alignment::Center),
+            ));
+            col = col.push(padded_control(
+                widget::row()
+                    .push(widget::text::body(fl!("keep-individual-files")))
+                    .push(widget::horizontal_space())
+                    .push(
+                        widget::toggler(self.config.keep_individual_files)
+                            .on_toggle(Message::ToggleKeepIndividualFiles),
+                    )
+                    .align_y(cosmic::iced::Alignment::Center),
+            ));
+            col = col.push(padded_control(
+                widget::column()
+                    .push(widget::text::body(fl!("sample-rate")))
+                    .push(
+                        cosmic::widget::segmented_control::horizontal(&self.sample_rate_model)
+                            .on_activate(Message::SampleRateChanged),
+                    )
+                    .spacing(spacing.space_xxs),
+            ));
+        }
+
+        col = col.push(div());
+        col = col.push(padded_control(
+            widget::button::suggested(fl!("start-recording")).on_press(Message::StartRecording),
+        ));
+
+        col.padding([8, 0, 8, 0]).into()
     }
 
     fn view_recording(&self) -> Element<'_, Message> {
-        let mut list = widget::list_column().padding(5).spacing(8);
+        let spacing = cosmic::theme::spacing();
+        let div = padded_control(divider::horizontal::default())
+            .padding([spacing.space_xxs, spacing.space_s]);
+
+        let mut col = widget::column();
 
         if let Some(ref err) = self.error_message {
-            list = list.add(widget::text::body(err.as_str()));
+            col = col.push(padded_control(widget::text::body(err.as_str())));
+            col = col.push(div);
         }
 
-        list = list.add(
+        col = col.push(padded_control(
             widget::row()
                 .push(widget::icon::from_name("media-record-symbolic").size(16))
                 .push(widget::text::title3(self.format_elapsed()))
                 .spacing(8)
                 .align_y(cosmic::iced::Alignment::Center),
-        );
+        ));
 
-        list = list.add(
+        col = col.push(padded_control(
             widget::row()
                 .push(
                     widget::button::standard(fl!("pause-recording"))
@@ -593,23 +690,24 @@ impl AppModel {
                         .on_press(Message::StopRecording),
                 )
                 .spacing(8),
-        );
+        ));
 
-        list.into()
+        col.padding([8, 0, 8, 0]).into()
     }
 
     fn view_paused(&self) -> Element<'_, Message> {
-        let mut list = widget::list_column().padding(5).spacing(8);
+        let mut col = widget::column();
 
-        list = list.add(
+        col = col.push(padded_control(
             widget::row()
                 .push(widget::text::body(fl!("paused")))
+                .push(widget::horizontal_space())
                 .push(widget::text::title3(self.format_elapsed()))
                 .spacing(8)
                 .align_y(cosmic::iced::Alignment::Center),
-        );
+        ));
 
-        list = list.add(
+        col = col.push(padded_control(
             widget::row()
                 .push(
                     widget::button::suggested(fl!("resume-recording"))
@@ -620,36 +718,52 @@ impl AppModel {
                         .on_press(Message::StopRecording),
                 )
                 .spacing(8),
-        );
+        ));
 
-        list.into()
+        col.padding([8, 0, 8, 0]).into()
     }
 
     fn view_stopped(&self) -> Element<'_, Message> {
-        let mut list = widget::list_column().padding(5).spacing(8);
+        let spacing = cosmic::theme::spacing();
+        let div = || {
+            padded_control(divider::horizontal::default())
+                .padding([spacing.space_xxs, spacing.space_s])
+        };
 
-        list = list.add(widget::text::title4(fl!("recording-saved")));
+        let mut col = widget::column();
+
+        col = col.push(padded_control(widget::text::title4(fl!("recording-saved"))));
 
         if let Some(ref p) = self.merged_path {
-            list = list.add(widget::text::body(fl!("merged-label")));
-            list = list.add(widget::text::caption(p.display().to_string()));
+            col = col.push(div());
+            col = col.push(padded_control(
+                widget::column()
+                    .push(widget::text::body(fl!("merged-label")))
+                    .push(widget::text::caption(p.display().to_string()))
+                    .spacing(2),
+            ));
         }
-
         if let Some(ref p) = self.mic_path {
-            list = list.add(widget::text::caption(p.display().to_string()));
+            col = col.push(padded_control(widget::text::caption(p.display().to_string())));
         }
         if let Some(ref p) = self.desktop_path {
-            list = list.add(widget::text::caption(p.display().to_string()));
+            col = col.push(padded_control(widget::text::caption(p.display().to_string())));
         }
 
-        list = list.add(widget::settings::item(
-            fl!("rename-label"),
-            widget::text_input(fl!("rename-placeholder"), &self.rename_input)
-                .on_input(Message::RenameInputChanged)
-                .on_submit(|_| Message::RenameRecording),
+        col = col.push(div());
+        col = col.push(padded_control(
+            widget::row()
+                .push(widget::text::body(fl!("rename-label")))
+                .push(
+                    widget::text_input(fl!("rename-placeholder"), &self.rename_input)
+                        .on_input(Message::RenameInputChanged)
+                        .on_submit(|_| Message::RenameRecording),
+                )
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center),
         ));
-
-        list = list.add(
+        col = col.push(div());
+        col = col.push(padded_control(
             widget::row()
                 .push(
                     widget::button::suggested(fl!("rename-confirm"))
@@ -660,8 +774,8 @@ impl AppModel {
                         .on_press(Message::DismissStoppedPrompt),
                 )
                 .spacing(8),
-        );
+        ));
 
-        list.into()
+        col.padding([8, 0, 8, 0]).into()
     }
 }
