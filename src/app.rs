@@ -1,51 +1,83 @@
-// SPDX-License-Identifier: {{ license }}
+// SPDX-License-Identifier: MPL-2.0
+
+use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::config::Config;
+use crate::dbus::RecorderDaemonProxy;
 use crate::fl;
+use crate::recording::RecordingState;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::{window::Id, Limits, Subscription};
 use cosmic::iced_winit::commands::popup::{destroy_popup, get_popup};
 use cosmic::prelude::*;
 use cosmic::widget;
-use futures_util::SinkExt;
+use futures_util::StreamExt;
 
-/// The application model stores app-specific state used to describe its interface and
-/// drive its logic.
 #[derive(Default)]
 pub struct AppModel {
-    /// Application state which is managed by the COSMIC runtime.
     core: cosmic::Core,
-    /// The popup id.
     popup: Option<Id>,
-    /// Configuration data that persists between application runs.
     config: Config,
-    /// Example row toggler.
-    example_row: bool,
+    state: RecordingState,
+    elapsed_secs: u64,
+    custom_filename: String,
+    rename_input: String,
+    mic_path: Option<PathBuf>,
+    desktop_path: Option<PathBuf>,
+    merged_path: Option<PathBuf>,
+    error_message: Option<String>,
 }
 
-/// Messages emitted by the application and its widgets.
 #[derive(Debug, Clone)]
 pub enum Message {
     TogglePopup,
     PopupClosed(Id),
-    SubscriptionChannel,
     UpdateConfig(Config),
-    ToggleExampleRow(bool),
+
+    // Recording controls — sent to daemon via D-Bus
+    StartRecording,
+    PauseRecording,
+    ResumeRecording,
+    StopRecording,
+
+    // Signals received from daemon
+    DaemonStateChanged(String),
+    DaemonRecordingStopped {
+        merged_path: String,
+        mic_path: String,
+        desktop_path: String,
+    },
+
+    // Timer
+    TimerTick,
+
+    // Filename / rename
+    CustomFilenameChanged(String),
+    RenameInputChanged(String),
+    RenameRecording,
+    RenameDone,
+    DismissStoppedPrompt,
+
+    // Config toggles
+    ToggleRecordMic(bool),
+    ToggleRecordDesktop(bool),
+    ToggleKeepIndividualFiles(bool),
+
+    // Errors
+    RecordingError(String),
+    DismissError,
+
+    /// No-op — returned from Tasks whose result is handled via D-Bus signals.
+    Noop,
 }
 
-/// Create a COSMIC application from the app model
 impl cosmic::Application for AppModel {
-    /// The async executor that will be used to run your application's commands.
     type Executor = cosmic::executor::Default;
-
-    /// Data that your application receives to its init method.
     type Flags = ();
-
-    /// Messages which the application and its widgets will emit.
     type Message = Message;
 
-    /// Unique identifier in RDNN (reverse domain name notation) format.
-    const APP_ID: &'static str = "{{ appid }}";
+    const APP_ID: &'static str = "dev.sindreo.CosmicExtRecorderApplet";
 
     fn core(&self) -> &cosmic::Core {
         &self.core
@@ -55,26 +87,20 @@ impl cosmic::Application for AppModel {
         &mut self.core
     }
 
-    /// Initializes the application with any given flags and startup commands.
     fn init(
         core: cosmic::Core,
         _flags: Self::Flags,
     ) -> (Self, Task<cosmic::Action<Self::Message>>) {
-        // Construct the app model with the runtime's core.
+        let config = cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
+            .map(|ctx| match Config::get_entry(&ctx) {
+                Ok(c) => c,
+                Err((_, c)) => c,
+            })
+            .unwrap_or_default();
+
         let app = AppModel {
             core,
-            config: cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
-                .map(|context| match Config::get_entry(&context) {
-                    Ok(config) => config,
-                    Err((_errors, config)) => {
-                        // for why in errors {
-                        //     tracing::error!(%why, "error loading app config");
-                        // }
-
-                        config
-                    }
-                })
-                .unwrap_or_default(),
+            config,
             ..Default::default()
         };
 
@@ -85,80 +111,48 @@ impl cosmic::Application for AppModel {
         Some(Message::PopupClosed(id))
     }
 
-    /// Describes the interface based on the current state of the application model.
-    ///
-    /// The applet's button in the panel will be drawn using the main view method.
-    /// This view should emit messages to toggle the applet's popup window, which will
-    /// be drawn using the `view_window` method.
     fn view(&self) -> Element<'_, Self::Message> {
+        let icon_name = match self.state {
+            RecordingState::Recording | RecordingState::Paused => "media-record-symbolic",
+            _ => "audio-input-microphone-symbolic",
+        };
+
         self.core
             .applet
-            .icon_button("display-symbolic")
+            .icon_button(icon_name)
             .on_press(Message::TogglePopup)
             .into()
     }
 
-    /// The applet's popup window will be drawn using this view method. If there are
-    /// multiple poups, you may match the id parameter to determine which popup to
-    /// create a view for.
     fn view_window(&self, _id: Id) -> Element<'_, Self::Message> {
-        let content_list = widget::list_column()
-            .padding(5)
-            .spacing(0)
-            .add(widget::settings::item(
-                fl!("example-row"),
-                widget::toggler(self.example_row).on_toggle(Message::ToggleExampleRow),
-            ));
-
-        self.core.applet.popup_container(content_list).into()
+        let content = match self.state {
+            RecordingState::Idle => self.view_idle(),
+            RecordingState::Recording => self.view_recording(),
+            RecordingState::Paused => self.view_paused(),
+            RecordingState::Stopped => self.view_stopped(),
+        };
+        self.core.applet.popup_container(content).into()
     }
 
-    /// Register subscriptions for this application.
-    ///
-    /// Subscriptions are long-lived async tasks running in the background which
-    /// emit messages to the application through a channel. They may be conditionally
-    /// activated by selectively appending to the subscription batch, and will
-    /// continue to execute for the duration that they remain in the batch.
     fn subscription(&self) -> Subscription<Self::Message> {
-        struct MySubscription;
-
-        Subscription::batch(vec![
-            // Create a subscription which emits updates through a channel.
-            Subscription::run_with_id(
-                std::any::TypeId::of::<MySubscription>(),
-                cosmic::iced::stream::channel(4, move |mut channel| async move {
-                    _ = channel.send(Message::SubscriptionChannel).await;
-
-                    futures_util::future::pending().await
-                }),
-            ),
-            // Watch for application configuration changes.
+        let mut subs = vec![
             self.core()
                 .watch_config::<Config>(Self::APP_ID)
-                .map(|update| {
-                    // for why in update.errors {
-                    //     tracing::error!(?why, "app config error");
-                    // }
+                .map(|u| Message::UpdateConfig(u.config)),
+            daemon_subscription(),
+        ];
 
-                    Message::UpdateConfig(update.config)
-                }),
-        ])
+        if self.state == RecordingState::Recording {
+            subs.push(
+                cosmic::iced::time::every(Duration::from_secs(1)).map(|_| Message::TimerTick),
+            );
+        }
+
+        Subscription::batch(subs)
     }
 
-    /// Handles messages emitted by the application and its widgets.
-    ///
-    /// Tasks may be returned for asynchronous execution of code in the background
-    /// on the application's async runtime. The application will not exit until all
-    /// tasks are finished.
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
         match message {
-            Message::SubscriptionChannel => {
-                // For example purposes only.
-            }
-            Message::UpdateConfig(config) => {
-                self.config = config;
-            }
-            Message::ToggleExampleRow(toggled) => self.example_row = toggled,
             Message::TogglePopup => {
                 return if let Some(p) = self.popup.take() {
                     destroy_popup(p)
@@ -178,18 +172,496 @@ impl cosmic::Application for AppModel {
                         .min_height(200.0)
                         .max_height(1080.0);
                     get_popup(popup_settings)
-                }
+                };
             }
+
             Message::PopupClosed(id) => {
                 if self.popup.as_ref() == Some(&id) {
                     self.popup = None;
                 }
             }
+
+            Message::UpdateConfig(config) => {
+                self.config = config;
+            }
+
+            Message::ToggleRecordMic(val) => {
+                self.config.record_mic = val;
+            }
+
+            Message::ToggleRecordDesktop(val) => {
+                self.config.record_desktop = val;
+            }
+
+            Message::ToggleKeepIndividualFiles(val) => {
+                self.config.keep_individual_files = val;
+            }
+
+            Message::CustomFilenameChanged(val) => {
+                self.custom_filename = val;
+            }
+
+            Message::StartRecording => {
+                let base_name = if self.custom_filename.trim().is_empty() {
+                    chrono::Local::now().format("%Y-%m-%dT%H-%M-%S").to_string()
+                } else {
+                    self.custom_filename.trim().to_string()
+                };
+
+                return Task::perform(
+                    async move {
+                        let conn = zbus::Connection::session().await?;
+                        let proxy = RecorderDaemonProxy::new(&conn).await?;
+                        proxy.start(&base_name).await
+                    },
+                    |result| {
+                        cosmic::Action::App(match result {
+                            Ok(()) => Message::Noop,
+                            Err(e) => Message::RecordingError(e.to_string()),
+                        })
+                    },
+                );
+            }
+
+            Message::PauseRecording => {
+                return Task::perform(
+                    async {
+                        let conn = zbus::Connection::session().await?;
+                        let proxy = RecorderDaemonProxy::new(&conn).await?;
+                        proxy.pause().await
+                    },
+                    |result| {
+                        cosmic::Action::App(match result {
+                            Ok(()) => Message::Noop,
+                            Err(e) => Message::RecordingError(e.to_string()),
+                        })
+                    },
+                );
+            }
+
+            Message::ResumeRecording => {
+                return Task::perform(
+                    async {
+                        let conn = zbus::Connection::session().await?;
+                        let proxy = RecorderDaemonProxy::new(&conn).await?;
+                        proxy.resume().await
+                    },
+                    |result| {
+                        cosmic::Action::App(match result {
+                            Ok(()) => Message::Noop,
+                            Err(e) => Message::RecordingError(e.to_string()),
+                        })
+                    },
+                );
+            }
+
+            Message::StopRecording => {
+                return Task::perform(
+                    async {
+                        let conn = zbus::Connection::session().await?;
+                        let proxy = RecorderDaemonProxy::new(&conn).await?;
+                        proxy.stop().await
+                    },
+                    |result| {
+                        cosmic::Action::App(match result {
+                            Ok(()) => Message::Noop,
+                            Err(e) => Message::RecordingError(e.to_string()),
+                        })
+                    },
+                );
+            }
+
+            // ── Daemon signal handlers ────────────────────────────────────────
+
+            Message::DaemonStateChanged(state) => {
+                match state.as_str() {
+                    "Recording" => {
+                        self.state = RecordingState::Recording;
+                        self.elapsed_secs = 0;
+                        self.mic_path = None;
+                        self.desktop_path = None;
+                        self.merged_path = None;
+                        self.error_message = None;
+                    }
+                    "Paused" => {
+                        self.state = RecordingState::Paused;
+                    }
+                    _ => {
+                        // "Idle" or unknown — reset if we weren't already showing
+                        // the Stopped view (which the applet manages locally).
+                        if self.state != RecordingState::Stopped {
+                            self.state = RecordingState::Idle;
+                        }
+                    }
+                }
+            }
+
+            Message::DaemonRecordingStopped {
+                merged_path,
+                mic_path,
+                desktop_path,
+            } => {
+                self.state = RecordingState::Stopped;
+                self.merged_path =
+                    if merged_path.is_empty() { None } else { Some(PathBuf::from(merged_path)) };
+                self.mic_path =
+                    if mic_path.is_empty() { None } else { Some(PathBuf::from(mic_path)) };
+                self.desktop_path =
+                    if desktop_path.is_empty() { None } else { Some(PathBuf::from(desktop_path)) };
+                self.rename_input.clear();
+            }
+
+            // ── Timer ─────────────────────────────────────────────────────────
+
+            Message::TimerTick => {
+                if self.state == RecordingState::Recording {
+                    self.elapsed_secs += 1;
+                }
+            }
+
+            // ── Rename ────────────────────────────────────────────────────────
+
+            Message::RenameInputChanged(val) => {
+                self.rename_input = val;
+            }
+
+            Message::RenameRecording => {
+                let new_name = self.rename_input.trim().to_string();
+                if new_name.is_empty() {
+                    self.state = RecordingState::Idle;
+                    return Task::none();
+                }
+
+                let mic_path = self.mic_path.clone();
+                let desktop_path = self.desktop_path.clone();
+                let merged_path = self.merged_path.clone();
+                let keep_individual_files = self.config.keep_individual_files;
+
+                return Task::perform(
+                    async move {
+                        use crate::recording::RecordingError;
+
+                        let appended =
+                            |old: &std::path::Path, suffix: &str| -> std::path::PathBuf {
+                                let dir =
+                                    old.parent().unwrap_or(std::path::Path::new("."));
+                                let stem = old
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("recording");
+                                let base = stem.strip_suffix(suffix).unwrap_or(stem);
+                                dir.join(format!("{base}_{new_name}{suffix}.wav"))
+                            };
+
+                        if let Some(ref old) = mic_path {
+                            if old.exists() {
+                                tokio::fs::rename(old, appended(old, "_mic"))
+                                    .await
+                                    .map_err(|e| RecordingError::Rename(e.to_string()))?;
+                            }
+                        }
+                        if let Some(ref old) = desktop_path {
+                            if old.exists() {
+                                tokio::fs::rename(old, appended(old, "_desktop"))
+                                    .await
+                                    .map_err(|e| RecordingError::Rename(e.to_string()))?;
+                            }
+                        }
+                        if let Some(ref old) = merged_path {
+                            if old.exists() {
+                                let new_path = if keep_individual_files {
+                                    appended(old, "_merged")
+                                } else {
+                                    let dir = old.parent().unwrap_or(std::path::Path::new("."));
+                                    let stem = old
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("recording");
+                                    dir.join(format!("{stem}_{new_name}.wav"))
+                                };
+                                tokio::fs::rename(old, new_path)
+                                    .await
+                                    .map_err(|e| RecordingError::Rename(e.to_string()))?;
+                            }
+                        }
+                        Ok::<_, RecordingError>(())
+                    },
+                    |result| {
+                        cosmic::Action::App(match result {
+                            Ok(()) => Message::RenameDone,
+                            Err(e) => Message::RecordingError(e.to_string()),
+                        })
+                    },
+                );
+            }
+
+            Message::RenameDone | Message::DismissStoppedPrompt => {
+                self.state = RecordingState::Idle;
+                self.mic_path = None;
+                self.desktop_path = None;
+                self.merged_path = None;
+                self.custom_filename.clear();
+                self.rename_input.clear();
+            }
+
+            Message::RecordingError(msg) => {
+                self.error_message = Some(msg);
+            }
+
+            Message::DismissError => {
+                self.error_message = None;
+            }
+
+            Message::Noop => {}
         }
+
         Task::none()
     }
 
     fn style(&self) -> Option<cosmic::iced_runtime::Appearance> {
         Some(cosmic::applet::style())
+    }
+}
+
+// ── Daemon D-Bus subscription ─────────────────────────────────────────────────
+
+fn daemon_subscription() -> Subscription<Message> {
+    struct DaemonSub;
+
+    Subscription::run_with_id(
+        std::any::TypeId::of::<DaemonSub>(),
+        futures_util::stream::once(async {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Message>(32);
+            tokio::spawn(daemon_task(tx));
+            futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|msg| (msg, rx))
+            })
+        })
+        .flatten(),
+    )
+}
+
+async fn daemon_task(tx: tokio::sync::mpsc::Sender<Message>) {
+    loop {
+        if let Err(e) = daemon_stream(&tx).await {
+            tx.send(Message::RecordingError(format!("Daemon: {e}")))
+                .await
+                .ok();
+        }
+        // Brief pause before reconnecting.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn daemon_stream(tx: &tokio::sync::mpsc::Sender<Message>) -> Result<(), String> {
+    let conn = zbus::Connection::session()
+        .await
+        .map_err(|e| e.to_string())?;
+    let proxy = RecorderDaemonProxy::new(&conn)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Sync initial state so the icon is correct on startup.
+    if let Ok(state) = proxy.current_state().await {
+        tx.send(Message::DaemonStateChanged(state)).await.ok();
+    }
+
+    let mut state_stream = proxy
+        .receive_state_changed()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut stopped_stream = proxy
+        .receive_recording_stopped()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut error_stream = proxy
+        .receive_recording_error()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    loop {
+        tokio::select! {
+            Some(sig) = state_stream.next() => {
+                if let Ok(args) = sig.args() {
+                    tx.send(Message::DaemonStateChanged(args.state().to_string())).await.ok();
+                }
+            }
+            Some(sig) = stopped_stream.next() => {
+                if let Ok(args) = sig.args() {
+                    tx.send(Message::DaemonRecordingStopped {
+                        merged_path: args.merged_path().to_string(),
+                        mic_path: args.mic_path().to_string(),
+                        desktop_path: args.desktop_path().to_string(),
+                    }).await.ok();
+                }
+            }
+            Some(sig) = error_stream.next() => {
+                if let Ok(args) = sig.args() {
+                    tx.send(Message::RecordingError(args.message().to_string())).await.ok();
+                }
+            }
+            else => break,
+        }
+    }
+
+    Ok(())
+}
+
+// ── View helpers ─────────────────────────────────────────────────────────────
+
+impl AppModel {
+    fn format_elapsed(&self) -> String {
+        let secs = self.elapsed_secs;
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        if h > 0 {
+            format!("{h:02}:{m:02}:{s:02}")
+        } else {
+            format!("{m:02}:{s:02}")
+        }
+    }
+
+    fn view_idle(&self) -> Element<'_, Message> {
+        let mut list = widget::list_column().padding(5).spacing(8);
+
+        if let Some(ref err) = self.error_message {
+            list = list.add(
+                widget::row()
+                    .push(widget::text::body(err.as_str()))
+                    .push(widget::horizontal_space())
+                    .push(
+                        widget::button::text(fl!("dismiss")).on_press(Message::DismissError),
+                    )
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center),
+            );
+        }
+
+        list = list.add(widget::settings::item(
+            fl!("filename-label"),
+            widget::text_input(fl!("filename-placeholder"), &self.custom_filename)
+                .on_input(Message::CustomFilenameChanged),
+        ));
+
+        list = list.add(widget::settings::item(
+            fl!("record-microphone"),
+            widget::toggler(self.config.record_mic).on_toggle(Message::ToggleRecordMic),
+        ));
+
+        list = list.add(widget::settings::item(
+            fl!("record-desktop"),
+            widget::toggler(self.config.record_desktop).on_toggle(Message::ToggleRecordDesktop),
+        ));
+
+        list = list.add(widget::settings::item(
+            fl!("keep-individual-files"),
+            widget::toggler(self.config.keep_individual_files)
+                .on_toggle(Message::ToggleKeepIndividualFiles),
+        ));
+
+        list = list.add(
+            widget::button::suggested(fl!("start-recording")).on_press(Message::StartRecording),
+        );
+
+        list.into()
+    }
+
+    fn view_recording(&self) -> Element<'_, Message> {
+        let mut list = widget::list_column().padding(5).spacing(8);
+
+        if let Some(ref err) = self.error_message {
+            list = list.add(widget::text::body(err.as_str()));
+        }
+
+        list = list.add(
+            widget::row()
+                .push(widget::icon::from_name("media-record-symbolic").size(16))
+                .push(widget::text::title3(self.format_elapsed()))
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center),
+        );
+
+        list = list.add(
+            widget::row()
+                .push(
+                    widget::button::standard(fl!("pause-recording"))
+                        .on_press(Message::PauseRecording),
+                )
+                .push(
+                    widget::button::destructive(fl!("stop-recording"))
+                        .on_press(Message::StopRecording),
+                )
+                .spacing(8),
+        );
+
+        list.into()
+    }
+
+    fn view_paused(&self) -> Element<'_, Message> {
+        let mut list = widget::list_column().padding(5).spacing(8);
+
+        list = list.add(
+            widget::row()
+                .push(widget::text::body(fl!("paused")))
+                .push(widget::text::title3(self.format_elapsed()))
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center),
+        );
+
+        list = list.add(
+            widget::row()
+                .push(
+                    widget::button::suggested(fl!("resume-recording"))
+                        .on_press(Message::ResumeRecording),
+                )
+                .push(
+                    widget::button::destructive(fl!("stop-recording"))
+                        .on_press(Message::StopRecording),
+                )
+                .spacing(8),
+        );
+
+        list.into()
+    }
+
+    fn view_stopped(&self) -> Element<'_, Message> {
+        let mut list = widget::list_column().padding(5).spacing(8);
+
+        list = list.add(widget::text::title4(fl!("recording-saved")));
+
+        if let Some(ref p) = self.merged_path {
+            list = list.add(widget::text::body(fl!("merged-label")));
+            list = list.add(widget::text::caption(p.display().to_string()));
+        }
+
+        if let Some(ref p) = self.mic_path {
+            list = list.add(widget::text::caption(p.display().to_string()));
+        }
+        if let Some(ref p) = self.desktop_path {
+            list = list.add(widget::text::caption(p.display().to_string()));
+        }
+
+        list = list.add(widget::settings::item(
+            fl!("rename-label"),
+            widget::text_input(fl!("rename-placeholder"), &self.rename_input)
+                .on_input(Message::RenameInputChanged)
+                .on_submit(|_| Message::RenameRecording),
+        ));
+
+        list = list.add(
+            widget::row()
+                .push(
+                    widget::button::suggested(fl!("rename-confirm"))
+                        .on_press(Message::RenameRecording),
+                )
+                .push(
+                    widget::button::standard(fl!("dismiss"))
+                        .on_press(Message::DismissStoppedPrompt),
+                )
+                .spacing(8),
+        );
+
+        list.into()
     }
 }

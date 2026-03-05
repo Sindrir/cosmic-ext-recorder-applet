@@ -1,6 +1,6 @@
-name := '{{ project-name }}'
-appid := '{{ appid }}'
-{% raw %}
+name := 'cosmic-ext-recorder-applet'
+appid := 'dev.sindreo.CosmicExtRecorderApplet'
+
 rootdir := ''
 prefix := '/usr'
 
@@ -9,8 +9,10 @@ base-dir := absolute_path(clean(rootdir / prefix))
 cargo-target-dir := env('CARGO_TARGET_DIR', 'target')
 appdata-dst := base-dir / 'share' / 'appdata' / appid + '.metainfo.xml'
 bin-dst := base-dir / 'bin' / name
+daemon-dst := base-dir / 'bin' / name + '-daemon'
 desktop-dst := base-dir / 'share' / 'applications' / appid + '.desktop'
 icon-dst := base-dir / 'share' / 'icons' / 'hicolor' / 'scalable' / 'apps' / appid + '.svg'
+service-dst := base-dir / 'share' / 'dbus-1' / 'services' / appid + '.service'
 
 # Default recipe which runs `just build-release`
 default: build-release
@@ -36,6 +38,10 @@ build-release *args: (build-debug '--release' args)
 # Compiles release profile with vendored dependencies
 build-vendored *args: vendor-extract (build-release '--frozen --offline' args)
 
+# Build with Nix (requires --impure due to libcosmic git submodules)
+nix-build:
+    nix build --impure
+
 # Runs a clippy check
 check *args:
     cargo clippy --all-features {{args}} -- -W clippy::pedantic
@@ -50,13 +56,16 @@ run *args:
 # Installs files
 install:
     install -Dm0755 {{ cargo-target-dir / 'release' / name }} {{bin-dst}}
+    install -Dm0755 {{ cargo-target-dir / 'release' / name + '-daemon' }} {{daemon-dst}}
     install -Dm0644 resources/app.desktop {{desktop-dst}}
     install -Dm0644 resources/app.metainfo.xml {{appdata-dst}}
     install -Dm0644 resources/icon.svg {{icon-dst}}
+    install -Dm0644 resources/{{ appid + '.service' }} {{service-dst}}
+    sed -i "s|@daemon-path@|{{daemon-dst}}|g" {{service-dst}}
 
 # Uninstalls installed files
 uninstall:
-    rm {{bin-dst}} {{desktop-dst}} {{icon-dst}}
+    rm {{bin-dst}} {{daemon-dst}} {{desktop-dst}} {{icon-dst}} {{service-dst}}
 
 # Vendor dependencies locally
 vendor:
@@ -79,4 +88,3 @@ tag version:
     git add Cargo.lock
     git commit -m 'release: {{version}}'
     git tag -a {{version}} -m ''
-{% endraw %}

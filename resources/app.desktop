@@ -1,13 +1,13 @@
 [Desktop Entry]
-Name={{ project-name | title_case }}
-Comment={{ description }}
+Name=Recorder for COSMIC™
+Comment=An unofficial audio recorder applet for the COSMIC™ desktop
 Type=Application
-Icon={{ appid }}
-Exec={{ project-name }} %F
+Icon=dev.sindreo.CosmicExtRecorderApplet
+Exec=cosmic-ext-recorder-applet %F
 Terminal=false
 StartupNotify=true
-Categories=COSMIC
-Keywords=COSMIC
+Categories=COSMIC;Audio;
+Keywords=COSMIC;record;audio;microphone;
 NoDisplay=true
 X-CosmicApplet=true
 X-CosmicHoverPopup=Auto
