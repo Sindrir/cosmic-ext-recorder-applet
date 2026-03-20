@@ -5,5 +5,7 @@ pub mod config;
 pub mod dbus;
 pub mod i18n;
 pub mod recording;
+pub mod volume_monitor;
+pub mod vu_bar;
 
 pub const APP_ID: &str = "dev.sindreo.CosmicExtRecorderApplet";

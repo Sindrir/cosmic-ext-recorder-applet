@@ -79,10 +79,13 @@
         postFixup = ''
           patchelf --add-rpath ${pkgs.lib.makeLibraryPath runtimeLibs} $out/bin/cosmic-ext-recorder-applet
           patchelf --add-rpath ${pkgs.lib.makeLibraryPath runtimeLibs} $out/bin/cosmic-ext-recorder-applet-daemon
+          patchelf --add-rpath ${pkgs.lib.makeLibraryPath runtimeLibs} $out/bin/cosmic-ext-recorder-applet-vu-meter
           wrapProgram $out/bin/cosmic-ext-recorder-applet \
             --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pulseaudio pkgs.ffmpeg ]}
           wrapProgram $out/bin/cosmic-ext-recorder-applet-daemon \
             --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pulseaudio pkgs.ffmpeg ]}
+          wrapProgram $out/bin/cosmic-ext-recorder-applet-vu-meter \
+            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pulseaudio ]}
         '';
       };
     };

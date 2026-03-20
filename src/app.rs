@@ -3,15 +3,20 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::config::Config;
+use crate::config::{Config, SampleRate};
 use crate::dbus::RecorderDaemonProxy;
 use crate::fl;
+use crate::recording::discover_monitor_source;
 use crate::recording::RecordingState;
+use crate::vu_bar::{vu_bar_popup, PeakMeter};
+use cosmic::applet::{menu_button, padded_control};
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::{window::Id, Limits, Subscription};
 use cosmic::iced_winit::commands::popup::{destroy_popup, get_popup};
 use cosmic::prelude::*;
 use cosmic::widget;
+use cosmic::widget::divider;
+use cosmic::widget::segmented_button;
 use futures_util::StreamExt;
 
 #[derive(Default)]
@@ -27,6 +32,11 @@ pub struct AppModel {
     desktop_path: Option<PathBuf>,
     merged_path: Option<PathBuf>,
     error_message: Option<String>,
+    settings_open: bool,
+    sample_rate_model: segmented_button::SingleSelectModel,
+    active_recording_label: String,
+    mic: PeakMeter,
+    desktop: PeakMeter,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +69,10 @@ pub enum Message {
     RenameDone,
     DismissStoppedPrompt,
 
+    // Settings accordion
+    ToggleSettings,
+    SampleRateChanged(segmented_button::Entity),
+
     // Config toggles
     ToggleRecordMic(bool),
     ToggleRecordDesktop(bool),
@@ -67,6 +81,13 @@ pub enum Message {
     // Errors
     RecordingError(String),
     DismissError,
+
+    // VU meter
+    MicLevel(f32),
+    DesktopLevel(f32),
+    PeakDecayTick,
+    /// No-op frame advance — keeps the popup canvas commit loop alive.
+    Redraw,
 
     /// No-op — returned from Tasks whose result is handled via D-Bus signals.
     Noop,
@@ -98,8 +119,10 @@ impl cosmic::Application for AppModel {
             })
             .unwrap_or_default();
 
+        let sample_rate_model = build_rate_model(config.sample_rate);
         let app = AppModel {
             core,
+            sample_rate_model,
             config,
             ..Default::default()
         };
@@ -146,6 +169,21 @@ impl cosmic::Application for AppModel {
             subs.push(
                 cosmic::iced::time::every(Duration::from_secs(1)).map(|_| Message::TimerTick),
             );
+            // Drive peak-hold decay at ~60 Hz (stable regardless of focus).
+            subs.push(
+                cosmic::iced::time::every(Duration::from_millis(16))
+                    .map(|_| Message::PeakDecayTick),
+            );
+            // Keep the popup canvas commit loop alive via frame callbacks.
+            subs.push(
+                cosmic::iced::window::wayland_frames().map(|_| Message::Redraw),
+            );
+            if self.config.record_mic {
+                subs.push(volume_monitor_subscription(None, false));
+            }
+            if self.config.record_desktop {
+                subs.push(volume_monitor_subscription(None, true));
+            }
         }
 
         Subscription::batch(subs)
@@ -182,7 +220,19 @@ impl cosmic::Application for AppModel {
             }
 
             Message::UpdateConfig(config) => {
+                self.sample_rate_model = build_rate_model(config.sample_rate);
                 self.config = config;
+            }
+
+            Message::ToggleSettings => {
+                self.settings_open = !self.settings_open;
+            }
+
+            Message::SampleRateChanged(id) => {
+                self.sample_rate_model.activate(id);
+                if let Some(&rate) = self.sample_rate_model.data::<SampleRate>(id) {
+                    self.config.sample_rate = rate;
+                }
             }
 
             Message::ToggleRecordMic(val) => {
@@ -207,6 +257,8 @@ impl cosmic::Application for AppModel {
                 } else {
                     self.custom_filename.trim().to_string()
                 };
+
+                self.active_recording_label = base_name.clone();
 
                 return Task::perform(
                     async move {
@@ -282,6 +334,8 @@ impl cosmic::Application for AppModel {
                         self.desktop_path = None;
                         self.merged_path = None;
                         self.error_message = None;
+                        self.mic = PeakMeter::default();
+                        self.desktop = PeakMeter::default();
                     }
                     "Paused" => {
                         self.state = RecordingState::Paused;
@@ -291,6 +345,7 @@ impl cosmic::Application for AppModel {
                         // the Stopped view (which the applet manages locally).
                         if self.state != RecordingState::Stopped {
                             self.state = RecordingState::Idle;
+                            self.active_recording_label.clear();
                         }
                     }
                 }
@@ -402,6 +457,7 @@ impl cosmic::Application for AppModel {
                 self.merged_path = None;
                 self.custom_filename.clear();
                 self.rename_input.clear();
+                self.active_recording_label.clear();
             }
 
             Message::RecordingError(msg) => {
@@ -412,6 +468,22 @@ impl cosmic::Application for AppModel {
                 self.error_message = None;
             }
 
+            Message::MicLevel(level) => {
+                self.mic.update(level);
+            }
+
+            Message::DesktopLevel(level) => {
+                self.desktop.update(level);
+            }
+
+            Message::PeakDecayTick => {
+                // ~60fps timer: 0.008/frame ≈ 0.5/s decay rate.
+                self.mic.decay(0.008);
+                self.desktop.decay(0.008);
+            }
+
+            Message::Redraw => {}
+
             Message::Noop => {}
         }
 
@@ -420,6 +492,60 @@ impl cosmic::Application for AppModel {
 
     fn style(&self) -> Option<cosmic::iced_runtime::Appearance> {
         Some(cosmic::applet::style())
+    }
+}
+
+// ── Volume monitor subscription ───────────────────────────────────────────────
+
+/// `is_desktop` — if true, discovers the monitor source and spawns a desktop monitor;
+/// if false, spawns a default-microphone monitor.
+fn volume_monitor_subscription(
+    _source_hint: Option<String>,
+    is_desktop: bool,
+) -> Subscription<Message> {
+    struct MicMonitor;
+    struct DesktopMonitor;
+
+    if is_desktop {
+        Subscription::run_with_id(
+            std::any::TypeId::of::<DesktopMonitor>(),
+            futures_util::stream::once(async move {
+                let source = match discover_monitor_source().await {
+                    Ok(src) => src,
+                    Err(_) => return futures_util::stream::empty().left_stream(),
+                };
+                let (child, rx) = match crate::volume_monitor::spawn_monitor(Some(source)).await
+                {
+                    Ok(pair) => pair,
+                    Err(_) => return futures_util::stream::empty().left_stream(),
+                };
+                // Keep `child` alive in the unfold state; dropping it would kill parec.
+                futures_util::stream::unfold((rx, child), |(mut rx, child)| async move {
+                    let level = crate::volume_monitor::recv_latest(&mut rx).await?;
+                    Some((Message::DesktopLevel(level), (rx, child)))
+                })
+                .right_stream()
+            })
+            .flatten(),
+        )
+    } else {
+        Subscription::run_with_id(
+            std::any::TypeId::of::<MicMonitor>(),
+            futures_util::stream::once(async move {
+                let (child, rx) =
+                    match crate::volume_monitor::spawn_monitor(None).await {
+                        Ok(pair) => pair,
+                        Err(_) => return futures_util::stream::empty().left_stream(),
+                    };
+                // Keep `child` alive in the unfold state; dropping it would kill parec.
+                futures_util::stream::unfold((rx, child), |(mut rx, child)| async move {
+                    let level = crate::volume_monitor::recv_latest(&mut rx).await?;
+                    Some((Message::MicLevel(level), (rx, child)))
+                })
+                .right_stream()
+            })
+            .flatten(),
+        )
     }
 }
 
@@ -507,6 +633,30 @@ async fn daemon_stream(tx: &tokio::sync::mpsc::Sender<Message>) -> Result<(), St
     Ok(())
 }
 
+// ── VU bar widget ─────────────────────────────────────────────────────────────
+
+/// Map linear RMS amplitude (0.0–1.0) to a perceptual display value (0.0–1.0).
+/// Uses a −60 dBFS floor so that normal speech levels visibly move the bar.
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+fn build_rate_model(rate: SampleRate) -> segmented_button::SingleSelectModel {
+    segmented_button::Model::builder()
+        .insert(|b| {
+            let b = b.text("16 kHz").data(SampleRate::Hz16000);
+            if rate == SampleRate::Hz16000 { b.activate() } else { b }
+        })
+        .insert(|b| {
+            let b = b.text("44.1 kHz").data(SampleRate::Hz44100);
+            if rate == SampleRate::Hz44100 { b.activate() } else { b }
+        })
+        .insert(|b| {
+            let b = b.text("48 kHz").data(SampleRate::Hz48000);
+            if rate == SampleRate::Hz48000 { b.activate() } else { b }
+        })
+        .build()
+}
+
 // ── View helpers ─────────────────────────────────────────────────────────────
 
 impl AppModel {
@@ -523,133 +673,247 @@ impl AppModel {
     }
 
     fn view_idle(&self) -> Element<'_, Message> {
-        let mut list = widget::list_column().padding(5).spacing(8);
+        let spacing = cosmic::theme::spacing();
+        let div = || {
+            padded_control(divider::horizontal::default())
+                .padding([spacing.space_xxs, spacing.space_s])
+        };
+
+        let mut col = widget::column();
 
         if let Some(ref err) = self.error_message {
-            list = list.add(
+            col = col.push(padded_control(
                 widget::row()
                     .push(widget::text::body(err.as_str()))
                     .push(widget::horizontal_space())
-                    .push(
-                        widget::button::text(fl!("dismiss")).on_press(Message::DismissError),
-                    )
+                    .push(widget::button::text(fl!("dismiss")).on_press(Message::DismissError))
                     .spacing(8)
                     .align_y(cosmic::iced::Alignment::Center),
-            );
+            ));
+            col = col.push(div());
         }
 
-        list = list.add(widget::settings::item(
-            fl!("filename-label"),
-            widget::text_input(fl!("filename-placeholder"), &self.custom_filename)
-                .on_input(Message::CustomFilenameChanged),
+        col = col.push(padded_control(
+            widget::row()
+                .push(widget::text::body(fl!("label-label")))
+                .push(
+                    widget::text_input(fl!("label-placeholder"), &self.custom_filename)
+                        .on_input(Message::CustomFilenameChanged),
+                )
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center),
         ));
 
-        list = list.add(widget::settings::item(
-            fl!("record-microphone"),
-            widget::toggler(self.config.record_mic).on_toggle(Message::ToggleRecordMic),
-        ));
+        col = col.push(div());
 
-        list = list.add(widget::settings::item(
-            fl!("record-desktop"),
-            widget::toggler(self.config.record_desktop).on_toggle(Message::ToggleRecordDesktop),
-        ));
-
-        list = list.add(widget::settings::item(
-            fl!("keep-individual-files"),
-            widget::toggler(self.config.keep_individual_files)
-                .on_toggle(Message::ToggleKeepIndividualFiles),
-        ));
-
-        list = list.add(
-            widget::button::suggested(fl!("start-recording")).on_press(Message::StartRecording),
+        let chevron = if self.settings_open { "go-up-symbolic" } else { "go-down-symbolic" };
+        col = col.push(
+            menu_button(
+                widget::row()
+                    .push(widget::text::body(fl!("settings")))
+                    .push(widget::horizontal_space())
+                    .push(widget::icon::from_name(chevron).size(16).symbolic(true))
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center),
+            )
+            .on_press(Message::ToggleSettings),
         );
 
-        list.into()
+        if self.settings_open {
+            col = col.push(div());
+            col = col.push(padded_control(
+                widget::row()
+                    .push(widget::text::body(fl!("record-microphone")))
+                    .push(widget::horizontal_space())
+                    .push(widget::toggler(self.config.record_mic).on_toggle(Message::ToggleRecordMic))
+                    .align_y(cosmic::iced::Alignment::Center),
+            ));
+            col = col.push(padded_control(
+                widget::row()
+                    .push(widget::text::body(fl!("record-desktop")))
+                    .push(widget::horizontal_space())
+                    .push(
+                        widget::toggler(self.config.record_desktop)
+                            .on_toggle(Message::ToggleRecordDesktop),
+                    )
+                    .align_y(cosmic::iced::Alignment::Center),
+            ));
+            col = col.push(padded_control(
+                widget::row()
+                    .push(widget::text::body(fl!("keep-individual-files")))
+                    .push(widget::horizontal_space())
+                    .push(
+                        widget::toggler(self.config.keep_individual_files)
+                            .on_toggle(Message::ToggleKeepIndividualFiles),
+                    )
+                    .align_y(cosmic::iced::Alignment::Center),
+            ));
+            col = col.push(padded_control(
+                widget::column()
+                    .push(widget::text::body(fl!("sample-rate")))
+                    .push(
+                        cosmic::widget::segmented_control::horizontal(&self.sample_rate_model)
+                            .on_activate(Message::SampleRateChanged),
+                    )
+                    .spacing(spacing.space_xxs),
+            ));
+        }
+
+        col = col.push(div());
+        col = col.push(padded_control(
+            widget::row()
+                .push(widget::horizontal_space())
+                .push(
+                    widget::button::icon(
+                        widget::icon::from_name("media-record-symbolic").size(48),
+                    )
+                    .on_press(Message::StartRecording),
+                )
+                .push(widget::horizontal_space()),
+        ));
+
+        col.padding([8, 0, 8, 0]).into()
     }
 
     fn view_recording(&self) -> Element<'_, Message> {
-        let mut list = widget::list_column().padding(5).spacing(8);
+        let spacing = cosmic::theme::spacing();
+        let div = padded_control(divider::horizontal::default())
+            .padding([spacing.space_xxs, spacing.space_s]);
+
+        let mut col = widget::column();
 
         if let Some(ref err) = self.error_message {
-            list = list.add(widget::text::body(err.as_str()));
+            col = col.push(padded_control(widget::text::body(err.as_str())));
+            col = col.push(div);
         }
 
-        list = list.add(
-            widget::row()
-                .push(widget::icon::from_name("media-record-symbolic").size(16))
-                .push(widget::text::title3(self.format_elapsed()))
-                .spacing(8)
-                .align_y(cosmic::iced::Alignment::Center),
-        );
+        let mut row = widget::row()
+            .push(widget::icon::from_name("media-record-symbolic").size(16))
+            .spacing(8)
+            .align_y(cosmic::iced::Alignment::Center);
 
-        list = list.add(
-            widget::row()
-                .push(
-                    widget::button::standard(fl!("pause-recording"))
-                        .on_press(Message::PauseRecording),
-                )
-                .push(
-                    widget::button::destructive(fl!("stop-recording"))
-                        .on_press(Message::StopRecording),
-                )
-                .spacing(8),
-        );
+        if !self.active_recording_label.is_empty() {
+            row = row.push(widget::text::body(&self.active_recording_label));
+        }
 
-        list.into()
+        row = row
+            .push(widget::horizontal_space())
+            .push(widget::text::title3(self.format_elapsed()))
+            .push(
+                widget::button::icon(
+                    widget::icon::from_name("media-playback-pause-symbolic").size(22),
+                )
+                .on_press(Message::PauseRecording),
+            )
+            .push(
+                widget::button::icon(
+                    widget::icon::from_name("media-playback-stop-symbolic").size(22),
+                )
+                .on_press(Message::StopRecording),
+            );
+
+        col = col.push(padded_control(row));
+
+        // VU meters
+        if self.config.record_mic || self.config.record_desktop {
+            let spacing = cosmic::theme::spacing();
+            let div = padded_control(divider::horizontal::default())
+                .padding([spacing.space_xxs, spacing.space_s]);
+            col = col.push(div);
+
+            if self.config.record_mic {
+                col = col.push(padded_control(widget::text::caption(fl!("mic-label"))));
+                col = col.push(
+                    padded_control(vu_bar_popup(self.mic.level, self.mic.peak))
+                        .padding([0, spacing.space_s]),
+                );
+            }
+            if self.config.record_desktop {
+                col = col.push(padded_control(widget::text::caption(fl!("desktop-label"))));
+                col = col.push(
+                    padded_control(vu_bar_popup(self.desktop.level, self.desktop.peak))
+                        .padding([0, spacing.space_s]),
+                );
+            }
+        }
+
+        col.padding([8, 0, 8, 0]).into()
     }
 
     fn view_paused(&self) -> Element<'_, Message> {
-        let mut list = widget::list_column().padding(5).spacing(8);
+        let mut col = widget::column();
 
-        list = list.add(
-            widget::row()
-                .push(widget::text::body(fl!("paused")))
-                .push(widget::text::title3(self.format_elapsed()))
-                .spacing(8)
-                .align_y(cosmic::iced::Alignment::Center),
-        );
+        let mut row = widget::row()
+            .push(widget::text::body(fl!("paused")))
+            .spacing(8)
+            .align_y(cosmic::iced::Alignment::Center);
 
-        list = list.add(
-            widget::row()
-                .push(
-                    widget::button::suggested(fl!("resume-recording"))
-                        .on_press(Message::ResumeRecording),
+        if !self.active_recording_label.is_empty() {
+            row = row.push(widget::text::body(&self.active_recording_label));
+        }
+
+        row = row
+            .push(widget::horizontal_space())
+            .push(widget::text::title3(self.format_elapsed()))
+            .push(
+                widget::button::icon(
+                    widget::icon::from_name("media-playback-start-symbolic").size(22),
                 )
-                .push(
-                    widget::button::destructive(fl!("stop-recording"))
-                        .on_press(Message::StopRecording),
+                .on_press(Message::ResumeRecording),
+            )
+            .push(
+                widget::button::icon(
+                    widget::icon::from_name("media-playback-stop-symbolic").size(22),
                 )
-                .spacing(8),
-        );
+                .on_press(Message::StopRecording),
+            );
 
-        list.into()
+        col = col.push(padded_control(row));
+
+        col.padding([8, 0, 8, 0]).into()
     }
 
     fn view_stopped(&self) -> Element<'_, Message> {
-        let mut list = widget::list_column().padding(5).spacing(8);
+        let spacing = cosmic::theme::spacing();
+        let div = || {
+            padded_control(divider::horizontal::default())
+                .padding([spacing.space_xxs, spacing.space_s])
+        };
 
-        list = list.add(widget::text::title4(fl!("recording-saved")));
+        let mut col = widget::column();
+
+        col = col.push(padded_control(widget::text::title4(fl!("recording-saved"))));
 
         if let Some(ref p) = self.merged_path {
-            list = list.add(widget::text::body(fl!("merged-label")));
-            list = list.add(widget::text::caption(p.display().to_string()));
+            col = col.push(div());
+            col = col.push(padded_control(
+                widget::column()
+                    .push(widget::text::body(fl!("merged-label")))
+                    .push(widget::text::caption(p.display().to_string()))
+                    .spacing(2),
+            ));
         }
-
         if let Some(ref p) = self.mic_path {
-            list = list.add(widget::text::caption(p.display().to_string()));
+            col = col.push(padded_control(widget::text::caption(p.display().to_string())));
         }
         if let Some(ref p) = self.desktop_path {
-            list = list.add(widget::text::caption(p.display().to_string()));
+            col = col.push(padded_control(widget::text::caption(p.display().to_string())));
         }
 
-        list = list.add(widget::settings::item(
-            fl!("rename-label"),
-            widget::text_input(fl!("rename-placeholder"), &self.rename_input)
-                .on_input(Message::RenameInputChanged)
-                .on_submit(|_| Message::RenameRecording),
+        col = col.push(div());
+        col = col.push(padded_control(
+            widget::row()
+                .push(widget::text::body(fl!("rename-label")))
+                .push(
+                    widget::text_input(fl!("rename-placeholder"), &self.rename_input)
+                        .on_input(Message::RenameInputChanged)
+                        .on_submit(|_| Message::RenameRecording),
+                )
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center),
         ));
-
-        list = list.add(
+        col = col.push(div());
+        col = col.push(padded_control(
             widget::row()
                 .push(
                     widget::button::suggested(fl!("rename-confirm"))
@@ -660,8 +924,8 @@ impl AppModel {
                         .on_press(Message::DismissStoppedPrompt),
                 )
                 .spacing(8),
-        );
+        ));
 
-        list.into()
+        col.padding([8, 0, 8, 0]).into()
     }
 }

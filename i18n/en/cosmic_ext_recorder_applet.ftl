@@ -12,8 +12,10 @@ paused = Paused
 idle = Idle
 
 # Settings
-filename-label = Filename
-filename-placeholder = recording
+settings = Settings
+sample-rate = Sample rate
+label-label = Label
+label-placeholder = ex. meeting, call with boss
 output-directory = Output Directory
 record-microphone = Record Microphone
 record-desktop = Record Desktop Audio
@@ -33,6 +35,10 @@ error-missing-deps = Missing dependencies: {$deps}
 error-no-monitor = Could not detect desktop audio monitor
 error-rename = Failed to rename recording
 error-generic = Recording error: {$msg}
+
+# VU meters
+mic-label = Mic
+desktop-label = Desktop
 
 # Timer
 elapsed = {$time}
