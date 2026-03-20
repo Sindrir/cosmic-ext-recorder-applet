@@ -36,5 +36,9 @@ error-no-monitor = Could not detect desktop audio monitor
 error-rename = Failed to rename recording
 error-generic = Recording error: {$msg}
 
+# VU meters
+mic-label = Mic
+desktop-label = Desktop
+
 # Timer
 elapsed = {$time}

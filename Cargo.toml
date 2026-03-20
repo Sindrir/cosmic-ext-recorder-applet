@@ -13,6 +13,10 @@ path = "src/bin/applet.rs"
 name = "cosmic-ext-recorder-applet-daemon"
 path = "src/bin/daemon.rs"
 
+[[bin]]
+name = "cosmic-ext-recorder-applet-vu-meter"
+path = "src/bin/vu_meter.rs"
+
 [lib]
 name = "cosmic_ext_recorder_applet"
 path = "src/lib.rs"

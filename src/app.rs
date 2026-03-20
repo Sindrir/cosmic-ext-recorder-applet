@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::{Config, SampleRate};
 use crate::dbus::RecorderDaemonProxy;
 use crate::fl;
 use crate::recording::discover_monitor_source;
 use crate::recording::RecordingState;
+use crate::vu_bar::{vu_bar_popup, PeakMeter};
 use cosmic::applet::{menu_button, padded_control};
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::{window::Id, Limits, Subscription};
@@ -34,11 +35,8 @@ pub struct AppModel {
     settings_open: bool,
     sample_rate_model: segmented_button::SingleSelectModel,
     active_recording_label: String,
-    mic_level: f32,
-    desktop_level: f32,
-    mic_peak: f32,
-    desktop_peak: f32,
-    peak_held_at: Option<Instant>,
+    mic: PeakMeter,
+    desktop: PeakMeter,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +86,8 @@ pub enum Message {
     MicLevel(f32),
     DesktopLevel(f32),
     PeakDecayTick,
+    /// No-op frame advance — keeps the popup canvas commit loop alive.
+    Redraw,
 
     /// No-op — returned from Tasks whose result is handled via D-Bus signals.
     Noop,
@@ -140,24 +140,11 @@ impl cosmic::Application for AppModel {
             _ => "audio-input-microphone-symbolic",
         };
 
-        let icon = self
-            .core
+        self.core
             .applet
             .icon_button(icon_name)
-            .on_press(Message::TogglePopup);
-
-        if self.state == RecordingState::Recording {
-            let mut row = widget::row().push(icon).spacing(4).align_y(cosmic::iced::Alignment::Center);
-            if self.config.record_mic {
-                row = row.push(vu_bar(self.mic_level, self.mic_peak));
-            }
-            if self.config.record_desktop {
-                row = row.push(vu_bar(self.desktop_level, self.desktop_peak));
-            }
-            row.into()
-        } else {
-            icon.into()
-        }
+            .on_press(Message::TogglePopup)
+            .into()
     }
 
     fn view_window(&self, _id: Id) -> Element<'_, Self::Message> {
@@ -182,9 +169,14 @@ impl cosmic::Application for AppModel {
             subs.push(
                 cosmic::iced::time::every(Duration::from_secs(1)).map(|_| Message::TimerTick),
             );
+            // Drive peak-hold decay at ~60 Hz (stable regardless of focus).
             subs.push(
-                cosmic::iced::time::every(Duration::from_millis(100))
+                cosmic::iced::time::every(Duration::from_millis(16))
                     .map(|_| Message::PeakDecayTick),
+            );
+            // Keep the popup canvas commit loop alive via frame callbacks.
+            subs.push(
+                cosmic::iced::window::wayland_frames().map(|_| Message::Redraw),
             );
             if self.config.record_mic {
                 subs.push(volume_monitor_subscription(None, false));
@@ -342,11 +334,8 @@ impl cosmic::Application for AppModel {
                         self.desktop_path = None;
                         self.merged_path = None;
                         self.error_message = None;
-                        self.mic_level = 0.0;
-                        self.desktop_level = 0.0;
-                        self.mic_peak = 0.0;
-                        self.desktop_peak = 0.0;
-                        self.peak_held_at = None;
+                        self.mic = PeakMeter::default();
+                        self.desktop = PeakMeter::default();
                     }
                     "Paused" => {
                         self.state = RecordingState::Paused;
@@ -480,26 +469,20 @@ impl cosmic::Application for AppModel {
             }
 
             Message::MicLevel(level) => {
-                self.mic_level = level;
-                if level > self.mic_peak {
-                    self.mic_peak = level;
-                    self.peak_held_at = Some(Instant::now());
-                }
+                self.mic.update(level);
             }
 
             Message::DesktopLevel(level) => {
-                self.desktop_level = level;
-                if level > self.desktop_peak {
-                    self.desktop_peak = level;
-                    self.peak_held_at = Some(Instant::now());
-                }
+                self.desktop.update(level);
             }
 
             Message::PeakDecayTick => {
-                let decay = 0.05_f32;
-                self.mic_peak = (self.mic_peak - decay).max(self.mic_level).max(0.0);
-                self.desktop_peak = (self.desktop_peak - decay).max(self.desktop_level).max(0.0);
+                // ~60fps timer: 0.008/frame ≈ 0.5/s decay rate.
+                self.mic.decay(0.008);
+                self.desktop.decay(0.008);
             }
+
+            Message::Redraw => {}
 
             Message::Noop => {}
         }
@@ -527,14 +510,19 @@ fn volume_monitor_subscription(
         Subscription::run_with_id(
             std::any::TypeId::of::<DesktopMonitor>(),
             futures_util::stream::once(async move {
-                let source = discover_monitor_source().await.ok();
-                let (_child, rx) = match crate::volume_monitor::spawn_monitor(source).await
+                let source = match discover_monitor_source().await {
+                    Ok(src) => src,
+                    Err(_) => return futures_util::stream::empty().left_stream(),
+                };
+                let (child, rx) = match crate::volume_monitor::spawn_monitor(Some(source)).await
                 {
                     Ok(pair) => pair,
                     Err(_) => return futures_util::stream::empty().left_stream(),
                 };
-                futures_util::stream::unfold(rx, |mut rx| async move {
-                    rx.recv().await.map(|level| (Message::DesktopLevel(level), rx))
+                // Keep `child` alive in the unfold state; dropping it would kill parec.
+                futures_util::stream::unfold((rx, child), |(mut rx, child)| async move {
+                    let level = crate::volume_monitor::recv_latest(&mut rx).await?;
+                    Some((Message::DesktopLevel(level), (rx, child)))
                 })
                 .right_stream()
             })
@@ -544,13 +532,15 @@ fn volume_monitor_subscription(
         Subscription::run_with_id(
             std::any::TypeId::of::<MicMonitor>(),
             futures_util::stream::once(async move {
-                let (_child, rx) =
+                let (child, rx) =
                     match crate::volume_monitor::spawn_monitor(None).await {
                         Ok(pair) => pair,
                         Err(_) => return futures_util::stream::empty().left_stream(),
                     };
-                futures_util::stream::unfold(rx, |mut rx| async move {
-                    rx.recv().await.map(|level| (Message::MicLevel(level), rx))
+                // Keep `child` alive in the unfold state; dropping it would kill parec.
+                futures_util::stream::unfold((rx, child), |(mut rx, child)| async move {
+                    let level = crate::volume_monitor::recv_latest(&mut rx).await?;
+                    Some((Message::MicLevel(level), (rx, child)))
                 })
                 .right_stream()
             })
@@ -645,87 +635,8 @@ async fn daemon_stream(tx: &tokio::sync::mpsc::Sender<Message>) -> Result<(), St
 
 // ── VU bar widget ─────────────────────────────────────────────────────────────
 
-struct VuBar {
-    level: f32,
-    peak: f32,
-}
-
-impl<Message> cosmic::widget::canvas::Program<Message, cosmic::Theme, cosmic::Renderer> for VuBar {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &(),
-        renderer: &cosmic::Renderer,
-        _theme: &cosmic::Theme,
-        bounds: cosmic::iced::Rectangle,
-        _cursor: cosmic::iced::advanced::mouse::Cursor,
-    ) -> Vec<cosmic::widget::canvas::Geometry<cosmic::Renderer>> {
-        use cosmic::iced::{Color, Point, Size};
-
-        const BLOCKS: usize = 10;
-        const GAP: f32 = 1.0;
-
-        let mut frame = cosmic::widget::canvas::Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-
-        // Horizontal layout: blocks go left to right.
-        let block_w = (w - GAP * (BLOCKS as f32 - 1.0)) / BLOCKS as f32;
-        let filled = (self.level * BLOCKS as f32).round() as usize;
-        let peak_block = ((self.peak * BLOCKS as f32) as usize).min(BLOCKS - 1);
-
-        for i in 0..BLOCKS {
-            let x = i as f32 * (block_w + GAP);
-            let top_left = Point::new(x, 0.0);
-            let size = Size::new(block_w, h);
-
-            // Block color based on position (0 = left/quiet, 9 = right/loud)
-            let active_color = if i < 6 {
-                Color::from_rgb8(0x3d, 0x9e, 0x3d) // green
-            } else if i < 8 {
-                Color::from_rgb8(0xc8, 0xa8, 0x00) // yellow
-            } else {
-                Color::from_rgb8(0xe0, 0x40, 0x40) // red
-            };
-
-            let color = if i < filled {
-                active_color
-            } else {
-                Color { a: 0.2, ..active_color }
-            };
-
-            frame.fill_rectangle(top_left, size, color);
-
-            // Peak hold: bright 1px line at the right edge of the peak block
-            if i == peak_block && self.peak > 0.01 {
-                frame.fill_rectangle(
-                    Point::new(x + block_w - 1.0, 0.0),
-                    Size::new(1.0, h),
-                    active_color,
-                );
-            }
-        }
-
-        vec![frame.into_geometry()]
-    }
-}
-
-/// Horizontal VU bar for use in the panel next to the icon.
-fn vu_bar(level: f32, peak: f32) -> Element<'static, Message> {
-    cosmic::widget::Canvas::new(VuBar { level, peak })
-        .width(cosmic::iced::Length::Fixed(56.0))
-        .height(cosmic::iced::Length::Fixed(8.0))
-        .into()
-}
-
-/// Horizontal VU bar with a taller height for use inside popup views.
-fn vu_bar_fixed(level: f32, peak: f32, height: f32) -> Element<'static, Message> {
-    cosmic::widget::Canvas::new(VuBar { level, peak })
-        .width(cosmic::iced::Length::Fixed(80.0))
-        .height(cosmic::iced::Length::Fixed(height))
-        .into()
-}
+/// Map linear RMS amplitude (0.0–1.0) to a perceptual display value (0.0–1.0).
+/// Uses a −60 dBFS floor so that normal speech levels visibly move the bar.
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -902,6 +813,29 @@ impl AppModel {
             );
 
         col = col.push(padded_control(row));
+
+        // VU meters
+        if self.config.record_mic || self.config.record_desktop {
+            let spacing = cosmic::theme::spacing();
+            let div = padded_control(divider::horizontal::default())
+                .padding([spacing.space_xxs, spacing.space_s]);
+            col = col.push(div);
+
+            if self.config.record_mic {
+                col = col.push(padded_control(widget::text::caption(fl!("mic-label"))));
+                col = col.push(
+                    padded_control(vu_bar_popup(self.mic.level, self.mic.peak))
+                        .padding([0, spacing.space_s]),
+                );
+            }
+            if self.config.record_desktop {
+                col = col.push(padded_control(widget::text::caption(fl!("desktop-label"))));
+                col = col.push(
+                    padded_control(vu_bar_popup(self.desktop.level, self.desktop.peak))
+                        .padding([0, spacing.space_s]),
+                );
+            }
+        }
 
         col.padding([8, 0, 8, 0]).into()
     }
