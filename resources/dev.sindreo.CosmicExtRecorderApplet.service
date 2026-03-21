@@ -1,3 +1,0 @@
-[D-BUS Service]
-Name=dev.sindreo.CosmicExtRecorderApplet
-Exec=@daemon-path@

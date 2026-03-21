@@ -31,7 +31,7 @@ The panel applet. Renders the icon and popup UI using [libcosmic](https://github
 
 ### `cosmic-ext-recorder-applet-daemon` (daemon / server)
 
-A background process that owns all recording state and spawns the actual recording processes. Registered as a D-Bus session service (`dev.sindreo.CosmicExtRecorderApplet`) so it is started on demand via D-Bus activation when the applet first connects.
+A background process that owns all recording state and spawns the actual recording processes. Registered as a D-Bus session service (`dev.sindrir.CosmicExtRecorderApplet`) so it is started on demand via D-Bus activation when the applet first connects.
 
 - Spawns `parec` processes for mic and desktop audio capture
 - Controls them via Unix signals: `SIGSTOP` to pause, `SIGCONT` to resume, `SIGINT` to stop
@@ -42,9 +42,9 @@ A background process that owns all recording state and spawns the actual recordi
 
 ### D-Bus Interface
 
-**Service:** `dev.sindreo.CosmicExtRecorderApplet`
-**Interface:** `dev.sindreo.CosmicExtRecorderApplet1`
-**Path:** `/dev/sindreo/CosmicExtRecorderApplet`
+**Service:** `dev.sindrir.CosmicExtRecorderApplet`
+**Interface:** `dev.sindrir.CosmicExtRecorderApplet1`
+**Path:** `/dev/sindrir/CosmicExtRecorderApplet`
 
 | Method / Signal | Description |
 |---|---|

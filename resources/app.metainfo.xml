@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>dev.sindreo.CosmicExtRecorderApplet</id>
+  <id>dev.sindrir.CosmicExtRecorderApplet</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MPL-2.0</project_license>
   <name>Recorder for COSMIC™</name>
   <summary>An unofficial audio recorder applet for the COSMIC™ desktop</summary>
-  <url type="homepage">https://github.com/sindreo/cosmic-ext-recorder-applet</url>
-  <launchable type="desktop-id">dev.sindreo.CosmicExtRecorderApplet.desktop</launchable>
+  <url type="homepage">https://github.com/Sindrir/cosmic-ext-recorder-applet</url>
+  <launchable type="desktop-id">dev.sindrir.CosmicExtRecorderApplet.desktop</launchable>
   <provides>
-    <id>dev.sindreo.CosmicExtRecorderApplet</id>
+    <id>dev.sindrir.CosmicExtRecorderApplet</id>
     <binaries>
       <binary>cosmic-ext-recorder-applet</binary>
     </binaries>

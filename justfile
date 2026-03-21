@@ -1,5 +1,5 @@
 name := 'cosmic-ext-recorder-applet'
-appid := 'dev.sindreo.CosmicExtRecorderApplet'
+appid := 'dev.sindrir.CosmicExtRecorderApplet'
 
 rootdir := ''
 prefix := '/usr'

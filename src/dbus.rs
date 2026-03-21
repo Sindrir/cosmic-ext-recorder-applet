@@ -10,8 +10,8 @@ use crate::config::Config as AppConfig;
 use crate::recording::{self, RecordingProcesses, RecordingState};
 use cosmic::cosmic_config::CosmicConfigEntry;
 
-pub const DBUS_NAME: &str = "dev.sindreo.CosmicExtRecorderApplet";
-pub const DBUS_PATH: &str = "/dev/sindreo/CosmicExtRecorderApplet";
+pub const DBUS_NAME: &str = "dev.sindrir.CosmicExtRecorderApplet";
+pub const DBUS_PATH: &str = "/dev/sindrir/CosmicExtRecorderApplet";
 
 // ── Server-side state ────────────────────────────────────────────────────────
 
@@ -39,7 +39,7 @@ impl RecorderInterface {
     }
 }
 
-#[zbus::interface(name = "dev.sindreo.CosmicExtRecorderApplet1")]
+#[zbus::interface(name = "dev.sindrir.CosmicExtRecorderApplet1")]
 impl RecorderInterface {
     // ── Signals ──────────────────────────────────────────────────────────────
 
@@ -274,9 +274,9 @@ impl RecorderInterface {
 // auto-generated signal receiver. State is read via the `current_state` method.
 
 #[zbus::proxy(
-    interface = "dev.sindreo.CosmicExtRecorderApplet1",
-    default_service = "dev.sindreo.CosmicExtRecorderApplet",
-    default_path = "/dev/sindreo/CosmicExtRecorderApplet",
+    interface = "dev.sindrir.CosmicExtRecorderApplet1",
+    default_service = "dev.sindrir.CosmicExtRecorderApplet",
+    default_path = "/dev/sindrir/CosmicExtRecorderApplet",
     gen_blocking = false
 )]
 pub trait RecorderDaemon {

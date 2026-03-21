@@ -18,7 +18,7 @@ use cosmic_ext_recorder_applet::{
 use cosmic::cosmic_config::CosmicConfigEntry;
 use futures_util::StreamExt;
 
-const APP_ID: &str = "dev.sindreo.CosmicExtRecorderApplet.VuMeter";
+const APP_ID: &str = "dev.sindrir.CosmicExtRecorderApplet.VuMeter";
 
 // ── Messages ──────────────────────────────────────────────────────────────────
 

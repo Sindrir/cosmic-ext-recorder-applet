@@ -98,7 +98,7 @@ impl cosmic::Application for AppModel {
     type Flags = ();
     type Message = Message;
 
-    const APP_ID: &'static str = "dev.sindreo.CosmicExtRecorderApplet";
+    const APP_ID: &'static str = "dev.sindrir.CosmicExtRecorderApplet";
 
     fn core(&self) -> &cosmic::Core {
         &self.core

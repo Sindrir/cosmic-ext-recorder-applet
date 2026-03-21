@@ -35,6 +35,16 @@
         LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
       };
 
+      homeManagerModules.default = { pkgs, ... }:
+        let
+          pkg = self.packages.${system}.default;
+        in
+        {
+          home.packages = [ pkg ];
+          xdg.dataFile."dbus-1/services/dev.sindrir.CosmicExtRecorderApplet.service".source =
+            "${pkg}/share/dbus-1/services/dev.sindrir.CosmicExtRecorderApplet.service";
+        };
+
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
         pname = "cosmic-ext-recorder-applet";
         version = "0.1.0";

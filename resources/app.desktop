@@ -2,7 +2,7 @@
 Name=Recorder for COSMIC™
 Comment=An unofficial audio recorder applet for the COSMIC™ desktop
 Type=Application
-Icon=dev.sindreo.CosmicExtRecorderApplet
+Icon=dev.sindrir.CosmicExtRecorderApplet
 Exec=cosmic-ext-recorder-applet %F
 Terminal=false
 StartupNotify=true

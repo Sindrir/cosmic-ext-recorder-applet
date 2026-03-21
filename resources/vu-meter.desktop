@@ -2,7 +2,7 @@
 Name=Recorder VU Meter for COSMIC™
 Comment=VU meter panel applet for the COSMIC™ recorder
 Type=Application
-Icon=dev.sindreo.CosmicExtRecorderApplet
+Icon=dev.sindrir.CosmicExtRecorderApplet
 Exec=cosmic-ext-recorder-applet-vu-meter %F
 Terminal=false
 StartupNotify=true
