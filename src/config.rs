@@ -35,6 +35,8 @@ pub struct Config {
     /// When false (default), only the merged file is saved; individual tracks are deleted.
     pub keep_individual_files: bool,
     pub sample_rate: SampleRate,
+    /// Automatically transcribe recordings via the transcriber daemon on stop.
+    pub transcribe_on_stop: bool,
 }
 
 impl Default for Config {
@@ -50,6 +52,7 @@ impl Default for Config {
             record_desktop: true,
             keep_individual_files: false,
             sample_rate: SampleRate::default(),
+            transcribe_on_stop: false,
         }
     }
 }

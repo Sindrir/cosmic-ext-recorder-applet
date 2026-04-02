@@ -26,9 +26,9 @@ const APP_ID: &str = "dev.sindrir.CosmicExtRecorderApplet.VuMeter";
 pub enum Message {
     /// Recording state changed from daemon ("Idle", "Recording", "Paused").
     DaemonStateChanged(String),
-    /// New RMS level from mic parec.
+    /// New RMS level from mic pw-record.
     MicLevel(f32),
-    /// New RMS level from desktop parec.
+    /// New RMS level from desktop pw-record.
     DesktopLevel(f32),
     /// Timer tick for peak hold decay (~60fps, stable regardless of focus).
     PeakDecayTick,

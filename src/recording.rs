@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
@@ -22,7 +22,7 @@ impl Default for RecordingState {
 
 #[derive(thiserror::Error, Debug, Clone)]
 pub enum RecordingError {
-    #[error("Failed to spawn parec: {0}")]
+    #[error("Failed to spawn pw-record: {0}")]
     Spawn(String),
     #[error("Failed to discover monitor source: {0}")]
     MonitorDiscovery(String),
@@ -34,79 +34,148 @@ pub enum RecordingError {
     Rename(String),
     #[error("Merge failed: {0}")]
     Merge(String),
+    #[error("Concatenation failed: {0}")]
+    Concat(String),
 }
 
-pub struct RecordingProcesses {
+/// A recording session that supports segment-based pause/resume.
+///
+/// On pause, pw-record processes are SIGINT'd so they finalize WAV headers.
+/// On resume, new pw-record processes are spawned writing to new segment files.
+/// On stop, segments are concatenated into final output files.
+pub struct RecordingSession {
+    /// Current pw-record processes (None when paused).
     pub mic: Option<Child>,
     pub desktop: Option<Child>,
+
+    /// Whether each track is enabled.
+    pub record_mic: bool,
+    pub record_desktop: bool,
+
+    /// Segment file paths produced so far (in order), including the current one.
+    pub mic_segments: Vec<PathBuf>,
+    pub desktop_segments: Vec<PathBuf>,
+
+    /// Base path stem without segment suffix (e.g. `/path/to/2024-01-01_mic`).
+    pub mic_base: PathBuf,
+    pub desktop_base: PathBuf,
+
+    /// Cached default sink node name (discovered once at start, reused on resume).
+    pub monitor_source: Option<String>,
+
+    /// Sample rate for spawning new pw-record instances.
+    pub sample_rate: u32,
 }
 
-impl Drop for RecordingProcesses {
+impl Drop for RecordingSession {
     fn drop(&mut self) {
-        // Best-effort cleanup: send SIGINT so parec finalizes WAV headers.
-        // Resume first in case the processes are SIGSTOP'd (signal not delivered to stopped procs).
+        // Best-effort cleanup: SIGINT any live pw-record processes.
         for child in [self.mic.as_ref(), self.desktop.as_ref()]
             .into_iter()
             .flatten()
         {
             if let Some(id) = child.id() {
                 let pid = Pid::from_raw(id as i32);
-                let _ = signal::kill(pid, Signal::SIGCONT);
                 let _ = signal::kill(pid, Signal::SIGINT);
             }
         }
     }
 }
 
-impl RecordingProcesses {
-    fn send_signal(&self, sig: Signal) -> Result<(), RecordingError> {
-        if let Some(ref child) = self.mic {
+impl RecordingSession {
+    /// Stop pw-record processes with SIGINT, wait for exit.
+    ///
+    /// pw-record finalizes WAV headers on SIGINT natively, so no post-fix needed.
+    async fn graceful_stop(&mut self) -> Result<(), RecordingError> {
+        if self.mic.is_none() && self.desktop.is_none() {
+            return Ok(());
+        }
+
+        // SIGINT to stop recording.
+        for child in [self.mic.as_ref(), self.desktop.as_ref()]
+            .into_iter()
+            .flatten()
+        {
             if let Some(id) = child.id() {
-                signal::kill(Pid::from_raw(id as i32), sig)
-                    .map_err(|e| RecordingError::Signal(e.to_string()))?;
+                let _ = signal::kill(Pid::from_raw(id as i32), Signal::SIGINT);
             }
         }
-        if let Some(ref child) = self.desktop {
-            if let Some(id) = child.id() {
-                signal::kill(Pid::from_raw(id as i32), sig)
-                    .map_err(|e| RecordingError::Signal(e.to_string()))?;
-            }
+
+        // Wait for clean exit.
+        if let Some(ref mut c) = self.mic {
+            let _ = c.wait().await;
         }
+        if let Some(ref mut c) = self.desktop {
+            let _ = c.wait().await;
+        }
+
+        self.mic = None;
+        self.desktop = None;
+
         Ok(())
     }
 
-    pub fn pause(&self) -> Result<(), RecordingError> {
-        self.send_signal(Signal::SIGSTOP)
+    /// Pause: stop pw-record processes gracefully, keeping segment files.
+    pub async fn pause(&mut self) -> Result<(), RecordingError> {
+        self.graceful_stop().await
     }
 
-    pub fn resume(&self) -> Result<(), RecordingError> {
-        self.send_signal(Signal::SIGCONT)
+    /// Spawn new pw-record instances writing to fresh segment files.
+    pub async fn resume(&mut self) -> Result<(), RecordingError> {
+        let rate_arg = format!("--rate={}", self.sample_rate);
+
+        if self.record_mic {
+            let seg = self.mic_segments.len();
+            let path = PathBuf::from(format!("{}_seg{seg}.wav", self.mic_base.display()));
+            let child = Command::new("pw-record")
+                .arg(&rate_arg)
+                .arg("--channels=1")
+                .arg(&path)
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| RecordingError::Spawn(e.to_string()))?;
+            self.mic_segments.push(path);
+            self.mic = Some(child);
+        }
+
+        if self.record_desktop {
+            let seg = self.desktop_segments.len();
+            let path = PathBuf::from(format!("{}_seg{seg}.wav", self.desktop_base.display()));
+            let monitor = self.monitor_source.as_deref().ok_or_else(|| {
+                RecordingError::MonitorDiscovery("No cached monitor source".into())
+            })?;
+            let child = Command::new("pw-record")
+                .arg("--target")
+                .arg(monitor)
+                .arg(&rate_arg)
+                .arg("--channels=1")
+                .arg(&path)
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| RecordingError::Spawn(e.to_string()))?;
+            self.desktop_segments.push(path);
+            self.desktop = Some(child);
+        }
+
+        Ok(())
     }
 
+    /// Stop: gracefully stop any live pw-record processes.
     pub async fn stop(&mut self) -> Result<(), RecordingError> {
-        // Resume first in case processes are paused (SIGINT won't be delivered to stopped procs)
-        let _ = self.send_signal(Signal::SIGCONT);
-        self.send_signal(Signal::SIGINT)?;
-
-        // Wait for processes to finalize WAV headers
-        if let Some(ref mut child) = self.mic {
-            let _ = child.wait().await;
-        }
-        if let Some(ref mut child) = self.desktop {
-            let _ = child.wait().await;
-        }
-        Ok(())
+        self.graceful_stop().await
     }
 }
 
-/// Discover the PulseAudio monitor source name for desktop audio capture.
+/// Discover the default audio sink node name for desktop audio capture.
 ///
-/// Returns `<default-sink>.monitor` — the PulseAudio monitor source name.
-/// This is passed to `parec --device`, which speaks the PulseAudio API and
-/// natively understands monitor sources.
+/// Uses `pw-metadata` to query PipeWire's default sink directly.
+/// `pw-record --target=<node.name>` auto-connects to the sink's monitor ports.
 pub async fn discover_monitor_source() -> Result<String, RecordingError> {
-    let output = Command::new("pactl")
-        .arg("get-default-sink")
+    let output = Command::new("pw-metadata")
+        .arg("-n")
+        .arg("default")
+        .arg("0")
+        .arg("default.audio.sink")
         .output()
         .await
         .map_err(|e| RecordingError::MonitorDiscovery(e.to_string()))?;
@@ -117,64 +186,162 @@ pub async fn discover_monitor_source() -> Result<String, RecordingError> {
         ));
     }
 
-    let sink = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if sink.is_empty() {
+    // Output format: `Found "default" 0 default.audio.sink value:{"name":"<node.name>"} type:...`
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let name = stdout
+        .find("\"name\":\"")
+        .and_then(|start| {
+            let rest = &stdout[start + 8..];
+            rest.find('"').map(|end| rest[..end].to_string())
+        })
+        .ok_or_else(|| {
+            RecordingError::MonitorDiscovery(format!(
+                "failed to parse sink name from pw-metadata: {stdout}"
+            ))
+        })?;
+
+    if name.is_empty() {
         return Err(RecordingError::MonitorDiscovery(
-            "pactl returned empty sink name".into(),
+            "pw-metadata returned empty sink name".into(),
         ));
     }
 
-    Ok(format!("{sink}.monitor"))
+    Ok(name)
 }
 
-/// Spawn recording processes based on configuration.
+/// Spawn recording processes and create a new recording session.
 pub async fn spawn_recording(
     record_mic: bool,
     record_desktop: bool,
-    mic_path: PathBuf,
-    desktop_path: PathBuf,
+    mic_base: PathBuf,
+    desktop_base: PathBuf,
     sample_rate: u32,
-) -> Result<RecordingProcesses, RecordingError> {
+) -> Result<RecordingSession, RecordingError> {
     let rate_arg = format!("--rate={sample_rate}");
 
+    let monitor_source = if record_desktop {
+        Some(discover_monitor_source().await?)
+    } else {
+        None
+    };
+
+    let mut mic_segments = Vec::new();
     let mic = if record_mic {
-        let child = Command::new("parec")
-            .arg("--file-format=wav")
+        let path = PathBuf::from(format!("{}_seg0.wav", mic_base.display()));
+        let child = Command::new("pw-record")
             .arg(&rate_arg)
             .arg("--channels=1")
-            .arg(&mic_path)
+            .arg(&path)
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| RecordingError::Spawn(e.to_string()))?;
+        mic_segments.push(path);
         Some(child)
     } else {
         None
     };
 
+    let mut desktop_segments = Vec::new();
     let desktop = if record_desktop {
-        let monitor = discover_monitor_source().await?;
-        let child = Command::new("parec")
-            .arg("--device")
-            .arg(&monitor)
-            .arg("--file-format=wav")
+        let path = PathBuf::from(format!("{}_seg0.wav", desktop_base.display()));
+        let child = Command::new("pw-record")
+            .arg("--target")
+            .arg(monitor_source.as_deref().unwrap())
             .arg(&rate_arg)
             .arg("--channels=1")
-            .arg(&desktop_path)
+            .arg(&path)
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| RecordingError::Spawn(e.to_string()))?;
+        desktop_segments.push(path);
         Some(child)
     } else {
         None
     };
 
-    Ok(RecordingProcesses { mic, desktop })
+    Ok(RecordingSession {
+        mic,
+        desktop,
+        record_mic,
+        record_desktop,
+        mic_segments,
+        desktop_segments,
+        mic_base,
+        desktop_base,
+        monitor_source,
+        sample_rate,
+    })
+}
+
+/// Concatenate WAV segment files into a single output file.
+///
+/// If only one segment exists, it is simply renamed.
+/// If multiple segments exist, ffmpeg's concat demuxer is used (`-c copy`, lossless).
+/// Segment files are removed after successful concatenation.
+pub async fn concat_segments(
+    segments: &[PathBuf],
+    output: &Path,
+) -> Result<(), RecordingError> {
+    if segments.is_empty() {
+        return Ok(());
+    }
+
+    if segments.len() == 1 {
+        tokio::fs::rename(&segments[0], output)
+            .await
+            .map_err(|e| RecordingError::Concat(e.to_string()))?;
+        return Ok(());
+    }
+
+    // Write concat list file for ffmpeg.
+    let list_path = output.with_extension("concat.txt");
+    let list_content: String = segments
+        .iter()
+        .map(|p| format!("file '{}'\n", p.display()))
+        .collect();
+    tokio::fs::write(&list_path, &list_content)
+        .await
+        .map_err(|e| RecordingError::Concat(e.to_string()))?;
+
+    let result = Command::new("ffmpeg")
+        .arg("-y")
+        .arg("-f")
+        .arg("concat")
+        .arg("-safe")
+        .arg("0")
+        .arg("-i")
+        .arg(&list_path)
+        .arg("-c")
+        .arg("copy")
+        .arg(output)
+        .output()
+        .await
+        .map_err(|e| RecordingError::Concat(e.to_string()))?;
+
+    // Always clean up the list file.
+    let _ = tokio::fs::remove_file(&list_path).await;
+
+    if !result.status.success() {
+        return Err(RecordingError::Concat(
+            String::from_utf8_lossy(&result.stderr)
+                .lines()
+                .last()
+                .unwrap_or("unknown ffmpeg error")
+                .to_string(),
+        ));
+    }
+
+    // Clean up segment files.
+    for seg in segments {
+        let _ = tokio::fs::remove_file(seg).await;
+    }
+
+    Ok(())
 }
 
 /// Mix mic and desktop recordings into a single file using ffmpeg.
 ///
 /// Uses `amix` with `normalize=0` so volumes are summed rather than halved.
-/// Returns the merged output path, or None if ffmpeg is unavailable.
 pub async fn merge_recordings(
     mic_path: &PathBuf,
     desktop_path: &PathBuf,
@@ -209,22 +376,31 @@ pub async fn merge_recordings(
 pub async fn check_dependencies() -> Result<(), RecordingError> {
     let mut missing = Vec::new();
 
-    if Command::new("pactl")
+    if Command::new("pw-metadata")
         .arg("--version")
         .output()
         .await
         .is_err()
     {
-        missing.push("pactl");
+        missing.push("pw-metadata");
     }
 
-    if Command::new("parec")
+    if Command::new("pw-record")
         .arg("--help")
         .output()
         .await
         .is_err()
     {
-        missing.push("parec");
+        missing.push("pw-record");
+    }
+
+    if Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .await
+        .is_err()
+    {
+        missing.push("ffmpeg");
     }
 
     if missing.is_empty() {

@@ -19,11 +19,36 @@ use cosmic::widget::divider;
 use cosmic::widget::segmented_button;
 use futures_util::StreamExt;
 
+/// Red filled circle with red ring — classic record icon.
+const RECORDING_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <circle cx="8" cy="8" r="7" fill="none" stroke="#e61a1a" stroke-width="1.5"/>
+  <circle cx="8" cy="8" r="4.5" fill="#e61a1a"/>
+</svg>"##;
+
+/// Desaturated red circle — start/record button for the popup.
+/// Same inner circle size as RECORDING_SVG (r=4.5 in a 16x16 viewBox).
+const START_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <circle cx="8" cy="8" r="4.5" fill="#b04040"/>
+</svg>"##;
+
+/// Build a pause SVG with the given bar color (hex like "#ffffff").
+fn paused_svg(bar_color: &str) -> Vec<u8> {
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <circle cx="8" cy="8" r="7" fill="none" stroke="#e61a1a" stroke-width="1.5"/>
+  <rect x="5" y="4.5" width="2.2" height="7" rx="0.5" fill="{bar_color}"/>
+  <rect x="8.8" y="4.5" width="2.2" height="7" rx="0.5" fill="{bar_color}"/>
+</svg>"##
+    )
+    .into_bytes()
+}
+
 #[derive(Default)]
 pub struct AppModel {
     core: cosmic::Core,
     popup: Option<Id>,
     config: Config,
+    config_handler: Option<cosmic_config::Config>,
     state: RecordingState,
     elapsed_secs: u64,
     custom_filename: String,
@@ -77,6 +102,7 @@ pub enum Message {
     ToggleRecordMic(bool),
     ToggleRecordDesktop(bool),
     ToggleKeepIndividualFiles(bool),
+    ToggleTranscribeOnStop(bool),
 
     // Errors
     RecordingError(String),
@@ -112,16 +138,22 @@ impl cosmic::Application for AppModel {
         core: cosmic::Core,
         _flags: Self::Flags,
     ) -> (Self, Task<cosmic::Action<Self::Message>>) {
-        let config = cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
-            .map(|ctx| match Config::get_entry(&ctx) {
-                Ok(c) => c,
-                Err((_, c)) => c,
-            })
-            .unwrap_or_default();
+        let (config, config_handler) = match cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
+        {
+            Ok(ctx) => {
+                let cfg = match Config::get_entry(&ctx) {
+                    Ok(c) => c,
+                    Err((_, c)) => c,
+                };
+                (cfg, Some(ctx))
+            }
+            Err(_) => (Config::default(), None),
+        };
 
         let sample_rate_model = build_rate_model(config.sample_rate);
         let app = AppModel {
             core,
+            config_handler,
             sample_rate_model,
             config,
             ..Default::default()
@@ -135,14 +167,32 @@ impl cosmic::Application for AppModel {
     }
 
     fn view(&self) -> Element<'_, Self::Message> {
-        let icon_name = match self.state {
-            RecordingState::Recording | RecordingState::Paused => "media-record-symbolic",
-            _ => "audio-input-microphone-symbolic",
+        let icon_handle = match self.state {
+            RecordingState::Recording => {
+                cosmic::widget::icon::from_svg_bytes(RECORDING_SVG)
+            }
+            RecordingState::Paused => {
+                let srgba = cosmic::theme::active().cosmic().background.on;
+                let color = format!(
+                    "#{:02x}{:02x}{:02x}",
+                    (srgba.red * 255.0) as u8,
+                    (srgba.green * 255.0) as u8,
+                    (srgba.blue * 255.0) as u8,
+                );
+                cosmic::widget::icon::from_svg_bytes(paused_svg(&color))
+            }
+            _ => {
+                return self
+                    .core
+                    .applet
+                    .icon_button("audio-input-microphone-symbolic")
+                    .on_press(Message::TogglePopup)
+                    .into();
+            }
         };
-
         self.core
             .applet
-            .icon_button(icon_name)
+            .icon_button_from_handle(icon_handle)
             .on_press(Message::TogglePopup)
             .into()
     }
@@ -232,19 +282,28 @@ impl cosmic::Application for AppModel {
                 self.sample_rate_model.activate(id);
                 if let Some(&rate) = self.sample_rate_model.data::<SampleRate>(id) {
                     self.config.sample_rate = rate;
+                    self.save_config();
                 }
             }
 
             Message::ToggleRecordMic(val) => {
                 self.config.record_mic = val;
+                self.save_config();
             }
 
             Message::ToggleRecordDesktop(val) => {
                 self.config.record_desktop = val;
+                self.save_config();
             }
 
             Message::ToggleKeepIndividualFiles(val) => {
                 self.config.keep_individual_files = val;
+                self.save_config();
+            }
+
+            Message::ToggleTranscribeOnStop(val) => {
+                self.config.transcribe_on_stop = val;
+                self.save_config();
             }
 
             Message::CustomFilenameChanged(val) => {
@@ -328,14 +387,17 @@ impl cosmic::Application for AppModel {
             Message::DaemonStateChanged(state) => {
                 match state.as_str() {
                     "Recording" => {
+                        // Only reset on fresh start (from Idle), not on resume (from Paused).
+                        if self.state != RecordingState::Paused {
+                            self.elapsed_secs = 0;
+                            self.mic_path = None;
+                            self.desktop_path = None;
+                            self.merged_path = None;
+                            self.error_message = None;
+                            self.mic = PeakMeter::default();
+                            self.desktop = PeakMeter::default();
+                        }
                         self.state = RecordingState::Recording;
-                        self.elapsed_secs = 0;
-                        self.mic_path = None;
-                        self.desktop_path = None;
-                        self.merged_path = None;
-                        self.error_message = None;
-                        self.mic = PeakMeter::default();
-                        self.desktop = PeakMeter::default();
                     }
                     "Paused" => {
                         self.state = RecordingState::Paused;
@@ -519,7 +581,7 @@ fn volume_monitor_subscription(
                     Ok(pair) => pair,
                     Err(_) => return futures_util::stream::empty().left_stream(),
                 };
-                // Keep `child` alive in the unfold state; dropping it would kill parec.
+                // Keep `child` alive in the unfold state; dropping it would kill pw-record.
                 futures_util::stream::unfold((rx, child), |(mut rx, child)| async move {
                     let level = crate::volume_monitor::recv_latest(&mut rx).await?;
                     Some((Message::DesktopLevel(level), (rx, child)))
@@ -537,7 +599,7 @@ fn volume_monitor_subscription(
                         Ok(pair) => pair,
                         Err(_) => return futures_util::stream::empty().left_stream(),
                     };
-                // Keep `child` alive in the unfold state; dropping it would kill parec.
+                // Keep `child` alive in the unfold state; dropping it would kill pw-record.
                 futures_util::stream::unfold((rx, child), |(mut rx, child)| async move {
                     let level = crate::volume_monitor::recv_latest(&mut rx).await?;
                     Some((Message::MicLevel(level), (rx, child)))
@@ -660,6 +722,14 @@ fn build_rate_model(rate: SampleRate) -> segmented_button::SingleSelectModel {
 // ── View helpers ─────────────────────────────────────────────────────────────
 
 impl AppModel {
+    fn save_config(&self) {
+        if let Some(ref handler) = self.config_handler {
+            if let Err(e) = self.config.write_entry(handler) {
+                eprintln!("Failed to save config: {e}");
+            }
+        }
+    }
+
     fn format_elapsed(&self) -> String {
         let secs = self.elapsed_secs;
         let h = secs / 3600;
@@ -749,6 +819,16 @@ impl AppModel {
                     .align_y(cosmic::iced::Alignment::Center),
             ));
             col = col.push(padded_control(
+                widget::row()
+                    .push(widget::text::body(fl!("transcribe-on-stop")))
+                    .push(widget::horizontal_space())
+                    .push(
+                        widget::toggler(self.config.transcribe_on_stop)
+                            .on_toggle(Message::ToggleTranscribeOnStop),
+                    )
+                    .align_y(cosmic::iced::Alignment::Center),
+            ));
+            col = col.push(padded_control(
                 widget::column()
                     .push(widget::text::body(fl!("sample-rate")))
                     .push(
@@ -764,9 +844,10 @@ impl AppModel {
             widget::row()
                 .push(widget::horizontal_space())
                 .push(
-                    widget::button::icon(
-                        widget::icon::from_name("media-record-symbolic").size(48),
+                    widget::button::custom(
+                        widget::icon::from_svg_bytes(START_SVG).icon().size(48),
                     )
+                    .class(cosmic::theme::Button::Icon)
                     .on_press(Message::StartRecording),
                 )
                 .push(widget::horizontal_space()),
@@ -929,3 +1010,4 @@ impl AppModel {
         col.padding([8, 0, 8, 0]).into()
     }
 }
+

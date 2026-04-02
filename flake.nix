@@ -23,7 +23,7 @@
           pkg-config
           just
           # Runtime tools used by the applet
-          pulseaudio  # provides parec and pactl
+          pipewire    # provides pw-record and pw-metadata
           ffmpeg      # merges mic + desktop tracks
         ];
 
@@ -43,6 +43,10 @@
           home.packages = [ pkg ];
           xdg.dataFile."dbus-1/services/dev.sindrir.CosmicExtRecorderApplet.service".source =
             "${pkg}/share/dbus-1/services/dev.sindrir.CosmicExtRecorderApplet.service";
+          xdg.dataFile."applications/dev.sindrir.CosmicExtRecorderApplet.desktop".source =
+            "${pkg}/share/applications/dev.sindrir.CosmicExtRecorderApplet.desktop";
+          xdg.dataFile."applications/dev.sindrir.CosmicExtRecorderApplet.VuMeter.desktop".source =
+            "${pkg}/share/applications/dev.sindrir.CosmicExtRecorderApplet.VuMeter.desktop";
         };
 
       packages.${system}.default = pkgs.rustPlatform.buildRustPackage {
@@ -87,15 +91,15 @@
         justFlags = "prefix=${placeholder "out"}";
 
         postFixup = ''
-          patchelf --add-rpath ${pkgs.lib.makeLibraryPath runtimeLibs} $out/bin/cosmic-ext-recorder-applet
-          patchelf --add-rpath ${pkgs.lib.makeLibraryPath runtimeLibs} $out/bin/cosmic-ext-recorder-applet-daemon
-          patchelf --add-rpath ${pkgs.lib.makeLibraryPath runtimeLibs} $out/bin/cosmic-ext-recorder-applet-vu-meter
           wrapProgram $out/bin/cosmic-ext-recorder-applet \
-            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pulseaudio pkgs.ffmpeg ]}
+            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pipewire pkgs.ffmpeg ]} \
+            --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs}
           wrapProgram $out/bin/cosmic-ext-recorder-applet-daemon \
-            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pulseaudio pkgs.ffmpeg ]}
+            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pipewire pkgs.ffmpeg ]} \
+            --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs}
           wrapProgram $out/bin/cosmic-ext-recorder-applet-vu-meter \
-            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pulseaudio ]}
+            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pipewire ]} \
+            --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs}
         '';
       };
     };

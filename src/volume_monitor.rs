@@ -3,26 +3,29 @@
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
-/// Spawn a parec monitoring process for a given PulseAudio source.
+/// Spawn a pw-record monitoring process for a given PipeWire source.
 ///
-/// `source` — PulseAudio source name; `None` uses the default microphone.
+/// `source` — PipeWire node name; `None` uses the default microphone.
 /// Returns the child process and a receiver that yields RMS level values (0.0–1.0)
 /// at roughly 172 Hz (one value per 64-sample chunk at 11025 Hz).
-/// `--latency-msec=10` keeps PulseAudio's internal buffer short so readings
+/// `--latency=10ms` keeps PipeWire's internal buffer short so readings
 /// reflect audio that just happened rather than audio from 100–200ms ago.
 pub async fn spawn_monitor(
     source: Option<String>,
 ) -> Result<(Child, tokio::sync::mpsc::Receiver<f32>), std::io::Error> {
-    let mut cmd = Command::new("parec");
+    let mut cmd = Command::new("pw-record");
     cmd.arg("--raw")
         .arg("--rate=11025")
         .arg("--channels=1")
-        .arg("--format=s16le")
-        .arg("--latency-msec=10");
+        .arg("--format=s16")
+        .arg("--latency=10ms");
 
     if let Some(ref src) = source {
-        cmd.arg(format!("--device={src}"));
+        cmd.arg(format!("--target={src}"));
     }
+
+    // pw-record writes to stdout when target is "-"
+    cmd.arg("-");
 
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())

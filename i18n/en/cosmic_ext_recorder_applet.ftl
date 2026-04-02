@@ -20,6 +20,7 @@ output-directory = Output Directory
 record-microphone = Record Microphone
 record-desktop = Record Desktop Audio
 keep-individual-files = Save individual tracks
+transcribe-on-stop = Transcribe on stop
 
 # Stopped / rename prompt
 recording-saved = Recording Saved

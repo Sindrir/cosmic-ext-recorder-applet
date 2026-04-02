@@ -1045,6 +1045,7 @@ dependencies = [
  "nix 0.29.0",
  "rust-embed",
  "serde",
+ "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "zbus 5.14.0",
