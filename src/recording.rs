@@ -206,7 +206,11 @@ pub async fn discover_monitor_source() -> Result<String, RecordingError> {
         ));
     }
 
-    Ok(name)
+    // The monitor source in PipeWire's PulseAudio compat layer is always
+    // named "<sink_name>.monitor". Targeting the sink node directly from a
+    // capture stream is unreliable — WirePlumber may fall back to the default
+    // mic instead of routing to the monitor.
+    Ok(format!("{name}.monitor"))
 }
 
 /// Spawn recording processes and create a new recording session.

@@ -206,7 +206,7 @@ impl RecorderInterface {
         #[zbus(signal_context)] ctxt: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
         // Take the session out — this acts as a re-entry guard.
-        let (mut session, mic_path, desktop_path, keep_individual_files, transcribe_on_stop) = {
+        let (mut session, mic_path, desktop_path, keep_individual_files) = {
             let mut inner = self.inner.lock().await;
             if inner.session.is_none() {
                 return Ok(());
@@ -216,7 +216,6 @@ impl RecorderInterface {
                 inner.mic_path.clone(),
                 inner.desktop_path.clone(),
                 inner.keep_individual_files,
-                inner.transcribe_on_stop,
             )
         };
 
@@ -321,70 +320,6 @@ impl RecorderInterface {
                 .await
                 .ok();
             Self::state_changed(&signal_ctxt, "Idle").await.ok();
-
-            // Trigger transcription via the transcriber daemon (fire-and-forget).
-            if transcribe_on_stop {
-                // Determine output directory from one of the track paths.
-                let output_dir = mic_path
-                    .as_ref()
-                    .or(desktop_path.as_ref())
-                    .and_then(|p| p.parent())
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-
-                // Submit multi-track job with individual track files.
-                let mic_for_job = if !individual_deleted { eff_mic } else { "" };
-                let desktop_for_job = if !individual_deleted { eff_desktop } else { "" };
-
-                // If individual files were deleted, fall back to merged file.
-                let (mic_arg, desktop_arg) = if !mic_for_job.is_empty()
-                    || !desktop_for_job.is_empty()
-                {
-                    (
-                        if mic_for_job.is_empty() {
-                            None
-                        } else {
-                            Some(mic_for_job)
-                        },
-                        if desktop_for_job.is_empty() {
-                            None
-                        } else {
-                            Some(desktop_for_job)
-                        },
-                    )
-                } else if !eff_merged.is_empty() {
-                    // Only merged file available — submit as single track.
-                    (Some(eff_merged), None)
-                } else {
-                    (None, None)
-                };
-
-                if mic_arg.is_some() || desktop_arg.is_some() {
-                    let stages = vec!["transcribe", "diarize", "label", "summarize"];
-                    match submit_transcription_job(
-                        &conn,
-                        mic_arg.as_deref(),
-                        desktop_arg.as_deref(),
-                        &output_dir,
-                        &stages,
-                        "no",
-                    )
-                    .await
-                    {
-                        Ok(job_id) => {
-                            eprintln!("Transcription job submitted: {job_id}");
-                        }
-                        Err(e) => {
-                            Self::recording_error(
-                                &signal_ctxt,
-                                &format!("Transcription job submission failed: {e}"),
-                            )
-                            .await
-                            .ok();
-                        }
-                    }
-                }
-            }
         });
 
         Ok(())
@@ -399,7 +334,7 @@ const TRANSCRIBER_DBUS_PATH: &str = "/dev/sindrir/Transcriber";
 /// Submit a pipeline job to the transcriber daemon via SubmitJob.
 /// Sends both mic and desktop tracks (when available) and the requested stages.
 /// This triggers D-Bus activation if the daemon isn't running.
-async fn submit_transcription_job(
+pub(crate) async fn submit_transcription_job(
     conn: &zbus::Connection,
     mic_path: Option<&str>,
     desktop_path: Option<&str>,

@@ -18,11 +18,12 @@ use cosmic::widget;
 use cosmic::widget::divider;
 use cosmic::widget::segmented_button;
 use futures_util::StreamExt;
+use zbus;
 
 /// Red filled circle with red ring — classic record icon.
 const RECORDING_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
-  <circle cx="8" cy="8" r="7" fill="none" stroke="#e61a1a" stroke-width="1.5"/>
-  <circle cx="8" cy="8" r="4.5" fill="#e61a1a"/>
+  <circle cx="8" cy="8" r="6" fill="none" stroke="#e61a1a" stroke-width="1.5"/>
+  <circle cx="8" cy="8" r="3.5" fill="#e61a1a"/>
 </svg>"##;
 
 /// Desaturated red circle — start/record button for the popup.
@@ -35,7 +36,7 @@ const START_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 fn paused_svg(bar_color: &str) -> Vec<u8> {
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
-  <circle cx="8" cy="8" r="7" fill="none" stroke="#e61a1a" stroke-width="1.5"/>
+  <circle cx="8" cy="8" r="6" fill="none" stroke="#e61a1a" stroke-width="1.5"/>
   <rect x="5" y="4.5" width="2.2" height="7" rx="0.5" fill="{bar_color}"/>
   <rect x="8.8" y="4.5" width="2.2" height="7" rx="0.5" fill="{bar_color}"/>
 </svg>"##
@@ -453,6 +454,7 @@ impl cosmic::Application for AppModel {
                 let desktop_path = self.desktop_path.clone();
                 let merged_path = self.merged_path.clone();
                 let keep_individual_files = self.config.keep_individual_files;
+                let transcribe_on_stop = self.config.transcribe_on_stop;
 
                 return Task::perform(
                     async move {
@@ -470,21 +472,35 @@ impl cosmic::Application for AppModel {
                                 dir.join(format!("{base}_{new_name}{suffix}.wav"))
                             };
 
-                        if let Some(ref old) = mic_path {
+                        let new_mic: Option<PathBuf> = if let Some(ref old) = mic_path {
                             if old.exists() {
-                                tokio::fs::rename(old, appended(old, "_mic"))
+                                let new = appended(old, "_mic");
+                                tokio::fs::rename(old, &new)
                                     .await
                                     .map_err(|e| RecordingError::Rename(e.to_string()))?;
+                                Some(new)
+                            } else {
+                                None
                             }
-                        }
-                        if let Some(ref old) = desktop_path {
+                        } else {
+                            None
+                        };
+
+                        let new_desktop: Option<PathBuf> = if let Some(ref old) = desktop_path {
                             if old.exists() {
-                                tokio::fs::rename(old, appended(old, "_desktop"))
+                                let new = appended(old, "_desktop");
+                                tokio::fs::rename(old, &new)
                                     .await
                                     .map_err(|e| RecordingError::Rename(e.to_string()))?;
+                                Some(new)
+                            } else {
+                                None
                             }
-                        }
-                        if let Some(ref old) = merged_path {
+                        } else {
+                            None
+                        };
+
+                        let new_merged: Option<PathBuf> = if let Some(ref old) = merged_path {
                             if old.exists() {
                                 let new_path = if keep_individual_files {
                                     appended(old, "_merged")
@@ -496,11 +512,21 @@ impl cosmic::Application for AppModel {
                                         .unwrap_or("recording");
                                     dir.join(format!("{stem}_{new_name}.wav"))
                                 };
-                                tokio::fs::rename(old, new_path)
+                                tokio::fs::rename(old, &new_path)
                                     .await
                                     .map_err(|e| RecordingError::Rename(e.to_string()))?;
+                                Some(new_path)
+                            } else {
+                                None
                             }
+                        } else {
+                            None
+                        };
+
+                        if transcribe_on_stop {
+                            trigger_transcription_job(new_mic, new_desktop, new_merged).await;
                         }
+
                         Ok::<_, RecordingError>(())
                     },
                     |result| {
@@ -512,7 +538,7 @@ impl cosmic::Application for AppModel {
                 );
             }
 
-            Message::RenameDone | Message::DismissStoppedPrompt => {
+            Message::RenameDone => {
                 self.state = RecordingState::Idle;
                 self.mic_path = None;
                 self.desktop_path = None;
@@ -520,6 +546,30 @@ impl cosmic::Application for AppModel {
                 self.custom_filename.clear();
                 self.rename_input.clear();
                 self.active_recording_label.clear();
+            }
+
+            Message::DismissStoppedPrompt => {
+                let mic = self.mic_path.clone();
+                let desktop = self.desktop_path.clone();
+                let merged = self.merged_path.clone();
+                let transcribe = self.config.transcribe_on_stop;
+
+                self.state = RecordingState::Idle;
+                self.mic_path = None;
+                self.desktop_path = None;
+                self.merged_path = None;
+                self.custom_filename.clear();
+                self.rename_input.clear();
+                self.active_recording_label.clear();
+
+                if transcribe {
+                    return Task::perform(
+                        async move {
+                            trigger_transcription_job(mic, desktop, merged).await;
+                        },
+                        |_| cosmic::Action::App(Message::Noop),
+                    );
+                }
             }
 
             Message::RecordingError(msg) => {
@@ -1009,5 +1059,52 @@ impl AppModel {
 
         col.padding([8, 0, 8, 0]).into()
     }
+}
+
+/// Fire-and-forget: submit a transcription job for the given paths.
+/// Falls back to `merged_path` as a single track if no individual files are present.
+async fn trigger_transcription_job(
+    mic_path: Option<PathBuf>,
+    desktop_path: Option<PathBuf>,
+    merged_path: Option<PathBuf>,
+) {
+    let Ok(conn) = zbus::Connection::session().await else {
+        return;
+    };
+
+    let output_dir = mic_path
+        .as_ref()
+        .or(desktop_path.as_ref())
+        .or(merged_path.as_ref())
+        .and_then(|p| p.parent())
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let mic_s = mic_path.as_ref().and_then(|p| p.to_str()).unwrap_or("").to_owned();
+    let desktop_s = desktop_path.as_ref().and_then(|p| p.to_str()).unwrap_or("").to_owned();
+    let merged_s = merged_path.as_ref().and_then(|p| p.to_str()).unwrap_or("").to_owned();
+
+    let (mic_arg, desktop_arg): (Option<&str>, Option<&str>) =
+        if !mic_s.is_empty() || !desktop_s.is_empty() {
+            (
+                if mic_s.is_empty() { None } else { Some(mic_s.as_str()) },
+                if desktop_s.is_empty() { None } else { Some(desktop_s.as_str()) },
+            )
+        } else if !merged_s.is_empty() {
+            (Some(merged_s.as_str()), None)
+        } else {
+            return;
+        };
+
+    let stages = ["transcribe", "diarize", "label", "summarize"];
+    let _ = crate::dbus::submit_transcription_job(
+        &conn,
+        mic_arg,
+        desktop_arg,
+        &output_dir,
+        &stages,
+        "no",
+    )
+    .await;
 }
 
