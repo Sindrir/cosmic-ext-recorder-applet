@@ -22,6 +22,7 @@ pub async fn spawn_monitor(
 
     if let Some(ref src) = source {
         cmd.arg(format!("--target={src}"));
+        cmd.arg("-P").arg(r#"{"stream.capture.sink":true}"#);
     }
 
     // pw-record writes to stdout when target is "-"

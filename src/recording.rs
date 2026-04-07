@@ -147,6 +147,7 @@ impl RecordingSession {
             let child = Command::new("pw-record")
                 .arg("--target")
                 .arg(monitor)
+                .arg("-P").arg(r#"{"stream.capture.sink":true}"#)
                 .arg(&rate_arg)
                 .arg("--channels=1")
                 .arg(&path)
@@ -168,9 +169,9 @@ impl RecordingSession {
 
 /// Discover the default audio sink node name for desktop audio capture.
 ///
-/// Uses `wpctl inspect @DEFAULT_SINK@` to reliably get the sink's `node.name`.
-/// `pw-record --target=<node.name>` with a sink target causes WirePlumber to
-/// route the capture stream to that sink's monitor ports.
+/// Uses `wpctl inspect @DEFAULT_SINK@` to get the sink's `node.name`.
+/// Pass the returned name to `pw-record --target=<node.name> -P '{"stream.capture.sink":true}'`
+/// to capture from that sink's monitor ports (desktop loopback).
 pub async fn discover_monitor_source() -> Result<String, RecordingError> {
     let output = Command::new("wpctl")
         .arg("inspect")
@@ -246,6 +247,7 @@ pub async fn spawn_recording(
         let child = Command::new("pw-record")
             .arg("--target")
             .arg(monitor_source.as_deref().unwrap())
+            .arg("-P").arg(r#"{"stream.capture.sink":true}"#)
             .arg(&rate_arg)
             .arg("--channels=1")
             .arg(&path)
