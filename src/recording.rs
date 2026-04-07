@@ -168,14 +168,13 @@ impl RecordingSession {
 
 /// Discover the default audio sink node name for desktop audio capture.
 ///
-/// Uses `pw-metadata` to query PipeWire's default sink directly.
-/// `pw-record --target=<node.name>` auto-connects to the sink's monitor ports.
+/// Uses `wpctl inspect @DEFAULT_SINK@` to reliably get the sink's `node.name`.
+/// `pw-record --target=<node.name>` with a sink target causes WirePlumber to
+/// route the capture stream to that sink's monitor ports.
 pub async fn discover_monitor_source() -> Result<String, RecordingError> {
-    let output = Command::new("pw-metadata")
-        .arg("-n")
-        .arg("default")
-        .arg("0")
-        .arg("default.audio.sink")
+    let output = Command::new("wpctl")
+        .arg("inspect")
+        .arg("@DEFAULT_SINK@")
         .output()
         .await
         .map_err(|e| RecordingError::MonitorDiscovery(e.to_string()))?;
@@ -186,31 +185,27 @@ pub async fn discover_monitor_source() -> Result<String, RecordingError> {
         ));
     }
 
-    // Output format: `Found "default" 0 default.audio.sink value:{"name":"<node.name>"} type:...`
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let name = stdout
-        .find("\"name\":\"")
-        .and_then(|start| {
-            let rest = &stdout[start + 8..];
-            rest.find('"').map(|end| rest[..end].to_string())
-        })
-        .ok_or_else(|| {
-            RecordingError::MonitorDiscovery(format!(
-                "failed to parse sink name from pw-metadata: {stdout}"
-            ))
-        })?;
-
-    if name.is_empty() {
-        return Err(RecordingError::MonitorDiscovery(
-            "pw-metadata returned empty sink name".into(),
-        ));
+    for line in stdout.lines() {
+        // Lines look like: `  * node.name = "bluez_output.50_C2_ED_..."` or
+        //                   `    node.name = "alsa_output.pci-..."`
+        let trimmed = line.trim().trim_start_matches("* ");
+        if let Some(rest) = trimmed.strip_prefix("node.name") {
+            let after_eq = rest.trim().trim_start_matches('=').trim();
+            if let Some(inner) = after_eq.strip_prefix('"') {
+                if let Some(end) = inner.find('"') {
+                    let name = &inner[..end];
+                    if !name.is_empty() {
+                        return Ok(name.to_string());
+                    }
+                }
+            }
+        }
     }
 
-    // The monitor source in PipeWire's PulseAudio compat layer is always
-    // named "<sink_name>.monitor". Targeting the sink node directly from a
-    // capture stream is unreliable — WirePlumber may fall back to the default
-    // mic instead of routing to the monitor.
-    Ok(format!("{name}.monitor"))
+    Err(RecordingError::MonitorDiscovery(
+        "wpctl inspect @DEFAULT_SINK@ did not contain node.name".into(),
+    ))
 }
 
 /// Spawn recording processes and create a new recording session.
@@ -380,13 +375,13 @@ pub async fn merge_recordings(
 pub async fn check_dependencies() -> Result<(), RecordingError> {
     let mut missing = Vec::new();
 
-    if Command::new("pw-metadata")
+    if Command::new("wpctl")
         .arg("--version")
         .output()
         .await
         .is_err()
     {
-        missing.push("pw-metadata");
+        missing.push("wpctl");
     }
 
     if Command::new("pw-record")
