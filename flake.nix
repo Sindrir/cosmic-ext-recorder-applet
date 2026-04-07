@@ -23,8 +23,9 @@
           pkg-config
           just
           # Runtime tools used by the applet
-          pipewire    # provides pw-record and pw-metadata
-          ffmpeg      # merges mic + desktop tracks
+          pipewire      # provides pw-record and pw-metadata
+          wireplumber   # provides wpctl (desktop audio discovery)
+          ffmpeg        # merges mic + desktop tracks
         ];
 
         buildInputs = with pkgs; [
@@ -95,7 +96,7 @@
             --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pipewire pkgs.ffmpeg ]} \
             --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs}
           wrapProgram $out/bin/cosmic-ext-recorder-applet-daemon \
-            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pipewire pkgs.ffmpeg ]} \
+            --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pipewire pkgs.wireplumber pkgs.ffmpeg ]} \
             --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath runtimeLibs}
           wrapProgram $out/bin/cosmic-ext-recorder-applet-vu-meter \
             --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.pipewire ]} \
