@@ -25,6 +25,22 @@ impl Default for SampleRate {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DesktopSource {
+    /// Capture the default sink's monitor (current behaviour).
+    AllOutput,
+    /// Capture a specific running application's audio stream.
+    App(String),
+    /// Capture a specific output sink's monitor.
+    Sink(String),
+}
+
+impl Default for DesktopSource {
+    fn default() -> Self {
+        Self::AllOutput
+    }
+}
+
 #[derive(Debug, Clone, CosmicConfigEntry, Eq, PartialEq)]
 #[version = 1]
 pub struct Config {
@@ -37,6 +53,10 @@ pub struct Config {
     pub sample_rate: SampleRate,
     /// Automatically transcribe recordings via the transcriber daemon on stop.
     pub transcribe_on_stop: bool,
+    /// None = system default microphone.
+    pub mic_source: Option<String>,
+    /// AllOutput = current behaviour (capture default sink monitor).
+    pub desktop_source: DesktopSource,
 }
 
 impl Default for Config {
@@ -53,6 +73,44 @@ impl Default for Config {
             keep_individual_files: false,
             sample_rate: SampleRate::default(),
             transcribe_on_stop: false,
+            mic_source: None,
+            desktop_source: DesktopSource::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_source_serde_all_output() {
+        let s = DesktopSource::AllOutput;
+        let json = serde_json::to_string(&s).unwrap();
+        let back: DesktopSource = serde_json::from_str(&json).unwrap();
+        assert_eq!(s, back);
+    }
+
+    #[test]
+    fn desktop_source_serde_app() {
+        let s = DesktopSource::App("Firefox".to_string());
+        let json = serde_json::to_string(&s).unwrap();
+        let back: DesktopSource = serde_json::from_str(&json).unwrap();
+        assert_eq!(s, back);
+    }
+
+    #[test]
+    fn desktop_source_serde_sink() {
+        let s = DesktopSource::Sink("alsa_output.pci-0000".to_string());
+        let json = serde_json::to_string(&s).unwrap();
+        let back: DesktopSource = serde_json::from_str(&json).unwrap();
+        assert_eq!(s, back);
+    }
+
+    #[test]
+    fn config_default_sources() {
+        let c = Config::default();
+        assert_eq!(c.mic_source, None);
+        assert_eq!(c.desktop_source, DesktopSource::AllOutput);
     }
 }
