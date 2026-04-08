@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 pub mod app;
+pub mod audio_devices;
 pub mod config;
 pub mod dbus;
 pub mod i18n;
