@@ -43,3 +43,12 @@ desktop-label = Desktop
 
 # Timer
 elapsed = {$time}
+
+# Sources accordion
+sources = Sources
+source-microphone = Microphone
+source-desktop = Desktop audio
+source-system-default = System default
+source-all-output = All output
+source-refresh = Refresh sources
+source-loading = Loading…
