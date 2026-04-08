@@ -3,11 +3,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::config::{Config, SampleRate};
+use crate::audio_devices::{AudioDevice, DeviceKind};
+use crate::config::{Config, DesktopSource, SampleRate};
 use crate::dbus::RecorderDaemonProxy;
 use crate::fl;
 use crate::recording::discover_monitor_source;
 use crate::recording::RecordingState;
+use crate::volume_monitor::MonitorTarget;
 use crate::vu_bar::{vu_bar_popup, PeakMeter};
 use cosmic::applet::{menu_button, padded_control};
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
@@ -59,6 +61,10 @@ pub struct AppModel {
     merged_path: Option<PathBuf>,
     error_message: Option<String>,
     settings_open: bool,
+    sources_open: bool,
+    available_mics: Vec<AudioDevice>,
+    available_desktop_sources: Vec<AudioDevice>,
+    devices_loading: bool,
     sample_rate_model: segmented_button::SingleSelectModel,
     active_recording_label: String,
     mic: PeakMeter,
@@ -98,6 +104,13 @@ pub enum Message {
     // Settings accordion
     ToggleSettings,
     SampleRateChanged(segmented_button::Entity),
+
+    // Sources accordion
+    ToggleSources,
+    RefreshDevices,
+    DevicesLoaded(Vec<AudioDevice>),
+    MicSourceChanged(Option<String>),
+    DesktopSourceChanged(DesktopSource),
 
     // Config toggles
     ToggleRecordMic(bool),
@@ -230,10 +243,19 @@ impl cosmic::Application for AppModel {
                 cosmic::iced::window::wayland_frames().map(|_| Message::Redraw),
             );
             if self.config.record_mic {
-                subs.push(volume_monitor_subscription(None, false));
+                let target = match &self.config.mic_source {
+                    None => MonitorTarget::DefaultMic,
+                    Some(name) => MonitorTarget::Mic(name.clone()),
+                };
+                subs.push(mic_monitor_subscription(target));
             }
             if self.config.record_desktop {
-                subs.push(volume_monitor_subscription(None, true));
+                let target = match &self.config.desktop_source {
+                    DesktopSource::AllOutput => MonitorTarget::DesktopAll,
+                    DesktopSource::Sink(name) => MonitorTarget::DesktopSink(name.clone()),
+                    DesktopSource::App(name) => MonitorTarget::DesktopApp(name.clone()),
+                };
+                subs.push(desktop_monitor_subscription(target));
             }
         }
 
@@ -277,6 +299,61 @@ impl cosmic::Application for AppModel {
 
             Message::ToggleSettings => {
                 self.settings_open = !self.settings_open;
+            }
+
+            Message::ToggleSources => {
+                self.sources_open = !self.sources_open;
+                if self.sources_open {
+                    self.devices_loading = true;
+                    return Task::perform(
+                        crate::audio_devices::list_audio_devices(),
+                        |result| {
+                            cosmic::Action::App(match result {
+                                Ok(devices) => Message::DevicesLoaded(devices),
+                                Err(e) => Message::RecordingError(e),
+                            })
+                        },
+                    );
+                }
+            }
+
+            Message::RefreshDevices => {
+                self.devices_loading = true;
+                return Task::perform(
+                    crate::audio_devices::list_audio_devices(),
+                    |result| {
+                        cosmic::Action::App(match result {
+                            Ok(devices) => Message::DevicesLoaded(devices),
+                            Err(e) => Message::RecordingError(e),
+                        })
+                    },
+                );
+            }
+
+            Message::DevicesLoaded(devices) => {
+                self.available_mics = devices
+                    .iter()
+                    .filter(|d| d.kind == DeviceKind::MicSource)
+                    .cloned()
+                    .collect();
+                self.available_desktop_sources = devices
+                    .iter()
+                    .filter(|d| {
+                        matches!(d.kind, DeviceKind::RunningApp | DeviceKind::OutputSink)
+                    })
+                    .cloned()
+                    .collect();
+                self.devices_loading = false;
+            }
+
+            Message::MicSourceChanged(source) => {
+                self.config.mic_source = source;
+                self.save_config();
+            }
+
+            Message::DesktopSourceChanged(source) => {
+                self.config.desktop_source = source;
+                self.save_config();
             }
 
             Message::SampleRateChanged(id) => {
@@ -607,58 +684,72 @@ impl cosmic::Application for AppModel {
     }
 }
 
-// ── Volume monitor subscription ───────────────────────────────────────────────
+// ── Volume monitor subscriptions ─────────────────────────────────────────────
 
-/// `is_desktop` — if true, discovers the monitor source and spawns a desktop monitor;
-/// if false, spawns a default-microphone monitor.
-fn volume_monitor_subscription(
-    _source_hint: Option<String>,
-    is_desktop: bool,
-) -> Subscription<Message> {
+fn mic_monitor_subscription(target: MonitorTarget) -> Subscription<Message> {
     struct MicMonitor;
-    struct DesktopMonitor;
-
-    if is_desktop {
-        Subscription::run_with_id(
-            std::any::TypeId::of::<DesktopMonitor>(),
-            futures_util::stream::once(async move {
-                let source = match discover_monitor_source().await {
-                    Ok(src) => src,
-                    Err(_) => return futures_util::stream::empty().left_stream(),
-                };
-                let (child, rx) = match crate::volume_monitor::spawn_monitor(Some(source)).await
-                {
+    let id_key = match &target {
+        MonitorTarget::DefaultMic => String::new(),
+        MonitorTarget::Mic(n) => n.clone(),
+        _ => String::new(),
+    };
+    Subscription::run_with_id(
+        (std::any::TypeId::of::<MicMonitor>(), id_key),
+        futures_util::stream::once(async move {
+            let source = match target {
+                MonitorTarget::Mic(name) => Some(name),
+                _ => None,
+            };
+            let (child, rx) =
+                match crate::volume_monitor::spawn_monitor(source, false).await {
                     Ok(pair) => pair,
                     Err(_) => return futures_util::stream::empty().left_stream(),
                 };
-                // Keep `child` alive in the unfold state; dropping it would kill pw-record.
-                futures_util::stream::unfold((rx, child), |(mut rx, child)| async move {
-                    let level = crate::volume_monitor::recv_latest(&mut rx).await?;
-                    Some((Message::DesktopLevel(level), (rx, child)))
-                })
-                .right_stream()
+            futures_util::stream::unfold((rx, child), |(mut rx, child)| async move {
+                let level = crate::volume_monitor::recv_latest(&mut rx).await?;
+                Some((Message::MicLevel(level), (rx, child)))
             })
-            .flatten(),
-        )
-    } else {
-        Subscription::run_with_id(
-            std::any::TypeId::of::<MicMonitor>(),
-            futures_util::stream::once(async move {
-                let (child, rx) =
-                    match crate::volume_monitor::spawn_monitor(None).await {
-                        Ok(pair) => pair,
+            .right_stream()
+        })
+        .flatten(),
+    )
+}
+
+fn desktop_monitor_subscription(target: MonitorTarget) -> Subscription<Message> {
+    struct DesktopMonitor;
+    let id_key = match &target {
+        MonitorTarget::DesktopAll => "all".to_string(),
+        MonitorTarget::DesktopSink(n) => format!("sink:{n}"),
+        MonitorTarget::DesktopApp(n) => format!("app:{n}"),
+        _ => "all".to_string(),
+    };
+    Subscription::run_with_id(
+        (std::any::TypeId::of::<DesktopMonitor>(), id_key),
+        futures_util::stream::once(async move {
+            let (source, capture_sink) = match target {
+                MonitorTarget::DesktopAll => {
+                    match crate::recording::discover_monitor_source().await {
+                        Ok(src) => (src, true),
                         Err(_) => return futures_util::stream::empty().left_stream(),
-                    };
-                // Keep `child` alive in the unfold state; dropping it would kill pw-record.
-                futures_util::stream::unfold((rx, child), |(mut rx, child)| async move {
-                    let level = crate::volume_monitor::recv_latest(&mut rx).await?;
-                    Some((Message::MicLevel(level), (rx, child)))
-                })
-                .right_stream()
+                    }
+                }
+                MonitorTarget::DesktopSink(name) => (name, true),
+                MonitorTarget::DesktopApp(name) => (name, false),
+                _ => return futures_util::stream::empty().left_stream(),
+            };
+            let (child, rx) =
+                match crate::volume_monitor::spawn_monitor(Some(source), capture_sink).await {
+                    Ok(pair) => pair,
+                    Err(_) => return futures_util::stream::empty().left_stream(),
+                };
+            futures_util::stream::unfold((rx, child), |(mut rx, child)| async move {
+                let level = crate::volume_monitor::recv_latest(&mut rx).await?;
+                Some((Message::DesktopLevel(level), (rx, child)))
             })
-            .flatten(),
-        )
-    }
+            .right_stream()
+        })
+        .flatten(),
+    )
 }
 
 // ── Daemon D-Bus subscription ─────────────────────────────────────────────────
@@ -780,6 +871,180 @@ impl AppModel {
         }
     }
 
+    /// Build the Sources accordion header label.
+    /// Shows active non-default sources appended after "Sources · ".
+    fn sources_label(&self) -> String {
+        let mic_name = self.config.mic_source.as_ref().map(|node| {
+            self.available_mics
+                .iter()
+                .find(|d| &d.node_name == node)
+                .map(|d| d.display_name.clone())
+                .unwrap_or_else(|| node.clone())
+        });
+
+        let desktop_name = match &self.config.desktop_source {
+            DesktopSource::AllOutput => None,
+            DesktopSource::App(node) | DesktopSource::Sink(node) => Some(
+                self.available_desktop_sources
+                    .iter()
+                    .find(|d| &d.node_name == node)
+                    .map(|d| d.display_name.clone())
+                    .unwrap_or_else(|| node.clone()),
+            ),
+        };
+
+        let parts: Vec<String> = [mic_name, desktop_name].into_iter().flatten().collect();
+        if parts.is_empty() {
+            fl!("sources")
+        } else {
+            format!("{} · {}", fl!("sources"), parts.join(", "))
+        }
+    }
+
+    fn view_sources_content(&self) -> cosmic::widget::Column<'_, Message> {
+        let spacing = cosmic::theme::spacing();
+        let mut col = widget::column();
+
+        if self.devices_loading {
+            col = col.push(padded_control(widget::text::body(fl!("source-loading"))));
+            return col;
+        }
+
+        // Microphone picker (only when record_mic is enabled).
+        if self.config.record_mic {
+            col = col.push(padded_control(
+                widget::text::caption(fl!("source-microphone")),
+            ));
+
+            // "System default" option.
+            let default_selected = self.config.mic_source.is_none();
+            let default_row = widget::row()
+                .push(widget::text::body(fl!("source-system-default")))
+                .push(widget::horizontal_space())
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center);
+            let default_row = if default_selected {
+                default_row.push(
+                    widget::icon::from_name("object-select-symbolic")
+                        .size(16)
+                        .symbolic(true),
+                )
+            } else {
+                default_row
+            };
+            col = col.push(
+                menu_button(default_row).on_press(Message::MicSourceChanged(None)),
+            );
+
+            for device in &self.available_mics {
+                let node_name = device.node_name.clone();
+                let is_selected = self.config.mic_source.as_deref() == Some(&device.node_name);
+                let row = widget::row()
+                    .push(widget::text::body(&device.display_name))
+                    .push(widget::horizontal_space())
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center);
+                let row = if is_selected {
+                    row.push(
+                        widget::icon::from_name("object-select-symbolic")
+                            .size(16)
+                            .symbolic(true),
+                    )
+                } else {
+                    row
+                };
+                col = col.push(
+                    menu_button(row).on_press(Message::MicSourceChanged(Some(node_name))),
+                );
+            }
+        }
+
+        // Desktop audio picker (only when record_desktop is enabled).
+        if self.config.record_desktop {
+            if self.config.record_mic {
+                let div = padded_control(divider::horizontal::default())
+                    .padding([spacing.space_xxs, spacing.space_s]);
+                col = col.push(div);
+            }
+
+            col = col.push(padded_control(
+                widget::text::caption(fl!("source-desktop")),
+            ));
+
+            // "All output" option.
+            let all_selected = self.config.desktop_source == DesktopSource::AllOutput;
+            let all_row = widget::row()
+                .push(widget::text::body(fl!("source-all-output")))
+                .push(widget::horizontal_space())
+                .spacing(8)
+                .align_y(cosmic::iced::Alignment::Center);
+            let all_row = if all_selected {
+                all_row.push(
+                    widget::icon::from_name("object-select-symbolic")
+                        .size(16)
+                        .symbolic(true),
+                )
+            } else {
+                all_row
+            };
+            col = col.push(
+                menu_button(all_row)
+                    .on_press(Message::DesktopSourceChanged(DesktopSource::AllOutput)),
+            );
+
+            for device in &self.available_desktop_sources {
+                let node_name = device.node_name.clone();
+                let is_selected = match &self.config.desktop_source {
+                    DesktopSource::App(n) | DesktopSource::Sink(n) => n == &device.node_name,
+                    DesktopSource::AllOutput => false,
+                };
+                let new_source = match device.kind {
+                    DeviceKind::RunningApp => DesktopSource::App(node_name.clone()),
+                    DeviceKind::OutputSink => DesktopSource::Sink(node_name.clone()),
+                    DeviceKind::MicSource => continue,
+                };
+                let row = widget::row()
+                    .push(widget::text::body(&device.display_name))
+                    .push(widget::horizontal_space())
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center);
+                let row = if is_selected {
+                    row.push(
+                        widget::icon::from_name("object-select-symbolic")
+                            .size(16)
+                            .symbolic(true),
+                    )
+                } else {
+                    row
+                };
+                col = col.push(
+                    menu_button(row).on_press(Message::DesktopSourceChanged(new_source)),
+                );
+            }
+        }
+
+        // Refresh button.
+        let div = padded_control(divider::horizontal::default())
+            .padding([spacing.space_xxs, spacing.space_s]);
+        col = col.push(div);
+        col = col.push(
+            menu_button(
+                widget::row()
+                    .push(
+                        widget::icon::from_name("view-refresh-symbolic")
+                            .size(16)
+                            .symbolic(true),
+                    )
+                    .push(widget::text::body(fl!("source-refresh")))
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center),
+            )
+            .on_press(Message::RefreshDevices),
+        );
+
+        col
+    }
+
     fn format_elapsed(&self) -> String {
         let secs = self.elapsed_secs;
         let h = secs / 3600;
@@ -826,6 +1091,26 @@ impl AppModel {
 
         col = col.push(div());
 
+        // Sources accordion — above Settings
+        let src_chevron = if self.sources_open { "go-up-symbolic" } else { "go-down-symbolic" };
+        col = col.push(
+            menu_button(
+                widget::row()
+                    .push(widget::text::body(self.sources_label()))
+                    .push(widget::horizontal_space())
+                    .push(widget::icon::from_name(src_chevron).size(16).symbolic(true))
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center),
+            )
+            .on_press(Message::ToggleSources),
+        );
+
+        if self.sources_open {
+            col = col.push(self.view_sources_content());
+        }
+
+        col = col.push(div());
+        // Settings accordion
         let chevron = if self.settings_open { "go-up-symbolic" } else { "go-down-symbolic" };
         col = col.push(
             menu_button(
@@ -944,6 +1229,12 @@ impl AppModel {
             );
 
         col = col.push(padded_control(row));
+
+        let has_custom_source = self.config.mic_source.is_some()
+            || self.config.desktop_source != DesktopSource::AllOutput;
+        if has_custom_source {
+            col = col.push(padded_control(widget::text::caption(self.sources_label())));
+        }
 
         // VU meters
         if self.config.record_mic || self.config.record_desktop {

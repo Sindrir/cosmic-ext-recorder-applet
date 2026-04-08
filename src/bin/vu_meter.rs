@@ -265,7 +265,7 @@ fn mic_subscription() -> Subscription<Message> {
         std::any::TypeId::of::<VuMic>(),
         futures_util::stream::once(async {
             let (child, rx) =
-                match cosmic_ext_recorder_applet::volume_monitor::spawn_monitor(None).await {
+                match cosmic_ext_recorder_applet::volume_monitor::spawn_monitor(None, false).await {
                     Ok(pair) => pair,
                     Err(_) => return futures_util::stream::empty().left_stream(),
                 };
@@ -289,7 +289,7 @@ fn desktop_subscription() -> Subscription<Message> {
                 Err(_) => return futures_util::stream::empty().left_stream(),
             };
             let (child, rx) =
-                match cosmic_ext_recorder_applet::volume_monitor::spawn_monitor(Some(source)).await {
+                match cosmic_ext_recorder_applet::volume_monitor::spawn_monitor(Some(source), true).await {
                     Ok(pair) => pair,
                     Err(_) => return futures_util::stream::empty().left_stream(),
                 };
