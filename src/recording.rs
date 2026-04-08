@@ -6,6 +6,8 @@ use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
 use tokio::process::{Child, Command};
 
+use crate::config::DesktopSource;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordingState {
     Idle,
@@ -60,11 +62,17 @@ pub struct RecordingSession {
     pub mic_base: PathBuf,
     pub desktop_base: PathBuf,
 
-    /// Cached default sink node name (discovered once at start, reused on resume).
+    /// Cached monitor node name for AllOutput desktop mode (discovered once at start).
     pub monitor_source: Option<String>,
 
     /// Sample rate for spawning new pw-record instances.
     pub sample_rate: u32,
+
+    /// None = default system mic.
+    pub mic_source: Option<String>,
+
+    /// Drives which desktop source to use on resume.
+    pub desktop_source: DesktopSource,
 }
 
 impl Drop for RecordingSession {
@@ -127,11 +135,12 @@ impl RecordingSession {
         if self.record_mic {
             let seg = self.mic_segments.len();
             let path = PathBuf::from(format!("{}_seg{seg}.wav", self.mic_base.display()));
-            let child = Command::new("pw-record")
-                .arg(&rate_arg)
-                .arg("--channels=1")
-                .arg(&path)
-                .kill_on_drop(true)
+            let mut cmd = Command::new("pw-record");
+            if let Some(ref src) = self.mic_source {
+                cmd.arg(format!("--target={src}"));
+            }
+            cmd.arg(&rate_arg).arg("--channels=1").arg(&path).kill_on_drop(true);
+            let child = cmd
                 .spawn()
                 .map_err(|e| RecordingError::Spawn(e.to_string()))?;
             self.mic_segments.push(path);
@@ -141,17 +150,26 @@ impl RecordingSession {
         if self.record_desktop {
             let seg = self.desktop_segments.len();
             let path = PathBuf::from(format!("{}_seg{seg}.wav", self.desktop_base.display()));
-            let monitor = self.monitor_source.as_deref().ok_or_else(|| {
-                RecordingError::MonitorDiscovery("No cached monitor source".into())
-            })?;
-            let child = Command::new("pw-record")
-                .arg("--target")
-                .arg(monitor)
-                .arg("-P").arg(r#"{"stream.capture.sink":true}"#)
-                .arg(&rate_arg)
-                .arg("--channels=1")
-                .arg(&path)
-                .kill_on_drop(true)
+            let (node_name, use_capture_sink) = match &self.desktop_source {
+                DesktopSource::AllOutput => (
+                    self.monitor_source
+                        .as_deref()
+                        .ok_or_else(|| {
+                            RecordingError::MonitorDiscovery("No cached monitor source".into())
+                        })?
+                        .to_string(),
+                    true,
+                ),
+                DesktopSource::Sink(name) => (name.clone(), true),
+                DesktopSource::App(name) => (name.clone(), false),
+            };
+            let mut cmd = Command::new("pw-record");
+            cmd.arg("--target").arg(&node_name);
+            if use_capture_sink {
+                cmd.arg("-P").arg(r#"{"stream.capture.sink":true}"#);
+            }
+            cmd.arg(&rate_arg).arg("--channels=1").arg(&path).kill_on_drop(true);
+            let child = cmd
                 .spawn()
                 .map_err(|e| RecordingError::Spawn(e.to_string()))?;
             self.desktop_segments.push(path);
@@ -216,23 +234,31 @@ pub async fn spawn_recording(
     mic_base: PathBuf,
     desktop_base: PathBuf,
     sample_rate: u32,
+    mic_source: Option<String>,
+    desktop_source: DesktopSource,
 ) -> Result<RecordingSession, RecordingError> {
     let rate_arg = format!("--rate={sample_rate}");
 
+    // Resolve desktop monitor node name (discovery only needed for AllOutput).
     let monitor_source = if record_desktop {
-        Some(discover_monitor_source().await?)
+        match &desktop_source {
+            DesktopSource::AllOutput => Some(discover_monitor_source().await?),
+            DesktopSource::Sink(_) | DesktopSource::App(_) => None,
+        }
     } else {
         None
     };
 
+    // Spawn mic.
     let mut mic_segments = Vec::new();
     let mic = if record_mic {
         let path = PathBuf::from(format!("{}_seg0.wav", mic_base.display()));
-        let child = Command::new("pw-record")
-            .arg(&rate_arg)
-            .arg("--channels=1")
-            .arg(&path)
-            .kill_on_drop(true)
+        let mut cmd = Command::new("pw-record");
+        if let Some(ref src) = mic_source {
+            cmd.arg(format!("--target={src}"));
+        }
+        cmd.arg(&rate_arg).arg("--channels=1").arg(&path).kill_on_drop(true);
+        let child = cmd
             .spawn()
             .map_err(|e| RecordingError::Spawn(e.to_string()))?;
         mic_segments.push(path);
@@ -241,17 +267,25 @@ pub async fn spawn_recording(
         None
     };
 
+    // Spawn desktop.
     let mut desktop_segments = Vec::new();
     let desktop = if record_desktop {
         let path = PathBuf::from(format!("{}_seg0.wav", desktop_base.display()));
-        let child = Command::new("pw-record")
-            .arg("--target")
-            .arg(monitor_source.as_deref().unwrap())
-            .arg("-P").arg(r#"{"stream.capture.sink":true}"#)
-            .arg(&rate_arg)
-            .arg("--channels=1")
-            .arg(&path)
-            .kill_on_drop(true)
+        let (node_name, use_capture_sink) = match &desktop_source {
+            DesktopSource::AllOutput => (
+                monitor_source.as_deref().unwrap().to_string(),
+                true,
+            ),
+            DesktopSource::Sink(name) => (name.clone(), true),
+            DesktopSource::App(name) => (name.clone(), false),
+        };
+        let mut cmd = Command::new("pw-record");
+        cmd.arg("--target").arg(&node_name);
+        if use_capture_sink {
+            cmd.arg("-P").arg(r#"{"stream.capture.sink":true}"#);
+        }
+        cmd.arg(&rate_arg).arg("--channels=1").arg(&path).kill_on_drop(true);
+        let child = cmd
             .spawn()
             .map_err(|e| RecordingError::Spawn(e.to_string()))?;
         desktop_segments.push(path);
@@ -271,6 +305,8 @@ pub async fn spawn_recording(
         desktop_base,
         monitor_source,
         sample_rate,
+        mic_source,
+        desktop_source,
     })
 }
 
