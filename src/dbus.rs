@@ -128,6 +128,8 @@ impl RecorderInterface {
             mic_base,
             desktop_base,
             config.sample_rate.as_u32(),
+            config.mic_source.clone(),
+            config.desktop_source.clone(),
         )
         .await
         .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
