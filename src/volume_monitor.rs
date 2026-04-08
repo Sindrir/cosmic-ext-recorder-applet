@@ -3,15 +3,31 @@
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
-/// Spawn a pw-record monitoring process for a given PipeWire source.
+/// Describes which audio source to monitor for VU metering.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MonitorTarget {
+    /// Default system microphone.
+    DefaultMic,
+    /// Specific microphone by PipeWire node name.
+    Mic(String),
+    /// Default sink monitor (all desktop audio). Requires discovery.
+    DesktopAll,
+    /// Specific output sink monitor.
+    DesktopSink(String),
+    /// Specific running app's audio stream.
+    DesktopApp(String),
+}
+
+/// Spawn a pw-record monitoring process.
 ///
-/// `source` — PipeWire node name; `None` uses the default microphone.
-/// Returns the child process and a receiver that yields RMS level values (0.0–1.0)
-/// at roughly 172 Hz (one value per 64-sample chunk at 11025 Hz).
-/// `--latency=10ms` keeps PipeWire's internal buffer short so readings
-/// reflect audio that just happened rather than audio from 100–200ms ago.
+/// - `source`: `None` = default mic; `Some(name)` = specific node.
+/// - `capture_sink`: when `true`, adds `-P '{"stream.capture.sink":true}'`
+///   so pw-record captures a sink's monitor ports rather than an input.
+///
+/// Returns the child process and a receiver yielding RMS level values (0.0–1.0).
 pub async fn spawn_monitor(
     source: Option<String>,
+    capture_sink: bool,
 ) -> Result<(Child, tokio::sync::mpsc::Receiver<f32>), std::io::Error> {
     let mut cmd = Command::new("pw-record");
     cmd.arg("--raw")
@@ -22,10 +38,11 @@ pub async fn spawn_monitor(
 
     if let Some(ref src) = source {
         cmd.arg(format!("--target={src}"));
-        cmd.arg("-P").arg(r#"{"stream.capture.sink":true}"#);
+        if capture_sink {
+            cmd.arg("-P").arg(r#"{"stream.capture.sink":true}"#);
+        }
     }
 
-    // pw-record writes to stdout when target is "-"
     cmd.arg("-");
 
     cmd.stdout(std::process::Stdio::piped())
@@ -38,7 +55,6 @@ pub async fn spawn_monitor(
     let (tx, rx) = tokio::sync::mpsc::channel::<f32>(8);
 
     tokio::spawn(async move {
-        // 64 samples × 2 bytes (s16le) = 128 bytes per chunk → ~172 Hz
         let mut buf = vec![0u8; 128];
         loop {
             match stdout.read_exact(&mut buf).await {
@@ -56,8 +72,7 @@ pub async fn spawn_monitor(
     Ok((child, rx))
 }
 
-/// Await the next level value from a monitor receiver, discarding any stale
-/// queued values so the caller always gets the most recent reading.
+/// Await the next level value from a monitor receiver, discarding stale queued values.
 pub async fn recv_latest(rx: &mut tokio::sync::mpsc::Receiver<f32>) -> Option<f32> {
     let first = rx.recv().await?;
     let mut latest = first;
